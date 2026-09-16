@@ -2195,8 +2195,9 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_spawn",
     label: "Spawn Sub-Agent",
     description:
-      "Spawn a sub-agent to work in parallel. Use `default` when no custom agent types are configured; it uses the current model and thinking level.",
+      "Spawn an available sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established.",
     promptGuidelines: [
+      "Before the first spawn in a project or session, call `subagent_list_types` to establish the available types. Reuse that result unless the configuration or project context may have changed.",
       "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
     ],
     parameters: {
@@ -2210,7 +2211,7 @@ export default function (pi: ExtensionAPI) {
         agent: {
           type: "string",
           description:
-            "Agent type name. Use `default` when no custom agent types are configured.",
+            "Available agent type name established by `subagent_list_types` or explicitly provided by the user.",
         },
         timeout_seconds: {
           type: "number",
@@ -2576,7 +2577,7 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_list_types",
     label: "List Sub-Agent Types",
     description:
-      "List configured sub-agent types with model and usage metadata.",
+      "List currently available sub-agent types with model and usage metadata. Use before the first spawn or when configuration may have changed.",
     parameters: {
       type: "object",
       properties: {},

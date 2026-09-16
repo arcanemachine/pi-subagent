@@ -673,13 +673,33 @@ test("formats spawn output for agents and users", async () => {
 
     const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
     assert.ok(spawnTool);
+    assert.equal(
+      spawnTool.description,
+      "Spawn an available sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established.",
+    );
+    assert.equal(
+      spawnTool.parameters.properties.agent.description,
+      "Available agent type name established by `subagent_list_types` or explicitly provided by the user.",
+    );
     assert.match(
       spawnTool.parameters.properties.task.description,
       /self-contained.*expected deliverable/i,
     );
     assert.match(
       spawnTool.promptGuidelines?.join("\n") ?? "",
+      /Before the first spawn in a project or session, call `subagent_list_types`.*Reuse that result unless the configuration or project context may have changed\./,
+    );
+    assert.match(
+      spawnTool.promptGuidelines?.join("\n") ?? "",
       /complete asynchronously.*notify automatically.*never poll.*by any means/i,
+    );
+    const listTypesTool = tools.find(
+      (tool) => tool.name === "subagent_list_types",
+    );
+    assert.ok(listTypesTool);
+    assert.equal(
+      listTypesTool.description,
+      "List currently available sub-agent types with model and usage metadata. Use before the first spawn or when configuration may have changed.",
     );
 
     const result = await spawnTool.execute(
