@@ -21,7 +21,14 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 import { spawn, ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   openSubagentFleet,
@@ -97,6 +104,7 @@ interface SubAgent {
   shutdownHandle?: NodeJS.Timeout;
   completionNotified?: boolean;
   lastStateChangeAt?: number;
+  forkSourceCleanup?: () => void;
 }
 
 const activeAgents = new Map<string, SubAgent>();
@@ -109,6 +117,7 @@ let hideDefaultSubagentFooter = false;
 let maxActiveSubagents: number | undefined = undefined;
 let defaultTimeoutSeconds: number | undefined = 180;
 let allowNestedSubagents = false;
+let allowForkSubagent = true;
 let sendCompletionMessage:
   | ((
       content: string,
@@ -140,9 +149,14 @@ type PiSubagentSettings = {
   max_active_subagents?: number;
   default_timeout_seconds?: number;
   allow_nested_subagents?: boolean;
+  allow_fork_subagent: boolean;
   hide_default_subagent_footer?: boolean;
   has_agent_configuration: boolean;
 };
+
+const BUILT_IN_FORK_AGENT_NAME = "fork";
+const FORK_AGENT_WHEN_TO_USE =
+  "Forks the current session and inherits its model and thinking level";
 
 const STALE_RUNNING_MS = 60_000;
 const EXTRA_SUBAGENT_INSTRUCTIONS =
@@ -157,6 +171,20 @@ const SUBAGENT_COMPLETION_INSTRUCTIONS = `Do the requested task only; do not exp
 When finished or blocked, call the \`subagent_complete\` tool with the complete deliverable for the parent in its \`result\` field. A successful call should be your final action. If the tool returns an error, correct the result and call it again. The result may use normal Markdown and should include evidence, changed files, commands, or open questions only when relevant. Do not include planning or process narration.
 
 If the completion tool is unavailable, return the complete deliverable as your final response instead.`;
+const FORKED_SUBAGENT_INTRO = `You are the parent assistant — the same assistant, forked into a parallel branch to handle a new assignment. The transcript above is the parent session's shared history and is background context only. Do not continue or repeat work already completed there, and do not treat the parent's last user message as your task.
+
+Complete only the new assignment below:`;
+const FORKED_SUBAGENT_GUIDANCE = `Follow user constraints from the transcript that still apply. You cannot spawn or manage sub-agents or use subagent tools. Do not call tools unless the assignment itself requires them.`;
+const FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS = `Do the requested task only; do not expand scope. If the task is too large, complete the highest-value slice and clearly state what remains.
+
+When finished or blocked, return the complete deliverable for the parent as your final response. The result may use normal Markdown and should include evidence, changed files, commands, or open questions only when relevant. Do not include planning or process narration.`;
+const FORK_SESSION_AFFINITY_HEADERS = new Set([
+  "x-opencode-session",
+  "x-session-affinity",
+  "x-session-id",
+  "x-client-request-id",
+  "session_id",
+]);
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -222,6 +250,11 @@ function normalizeManualTimeoutSeconds(raw: unknown): number | undefined {
 }
 
 function normalizeAllowNestedSubagents(raw: unknown): boolean | undefined {
+  if (typeof raw !== "boolean") return undefined;
+  return raw;
+}
+
+function normalizeAllowForkSubagent(raw: unknown): boolean | undefined {
   if (typeof raw !== "boolean") return undefined;
   return raw;
 }
@@ -292,11 +325,30 @@ function getPiSubagentSettings(
   const normalizedAgents: Record<string, SubagentProfile> = {};
 
   for (const [agentName, agentConfig] of Object.entries(mergedAgents)) {
+    if (agentName === BUILT_IN_FORK_AGENT_NAME) {
+      throw new Error(
+        `Invalid pi-subagent configuration: agent name "fork" is reserved ` +
+          `for the built-in current-session fork sub-agent.`,
+      );
+    }
     if (!isRecord(agentConfig)) continue;
 
     const model =
       typeof agentConfig.model === "string" ? agentConfig.model.trim() : "";
     if (!model) continue;
+
+    const rawFork = agentConfig.fork;
+    if (typeof rawFork === "boolean") {
+      throw new Error(
+        `Invalid pi-subagent configuration for agent "${agentName}": ` +
+          `boolean "fork" is not supported. Use a session ID or path, or the ` +
+          `built-in "fork" agent to fork the current session.`,
+      );
+    }
+    const fork =
+      typeof rawFork === "string" && rawFork.trim()
+        ? rawFork.trim()
+        : undefined;
 
     const thinkingLevel = normalizeThinkingLevel(agentConfig.thinking_level);
     const whenToUse =
@@ -306,10 +358,6 @@ function getPiSubagentSettings(
     const extraContext =
       typeof agentConfig.extra_context === "string"
         ? agentConfig.extra_context.trim()
-        : undefined;
-    const fork =
-      typeof agentConfig.fork === "string"
-        ? agentConfig.fork.trim()
         : undefined;
 
     normalizedAgents[agentName] = {
@@ -332,6 +380,8 @@ function getPiSubagentSettings(
     allow_nested_subagents:
       normalizeAllowNestedSubagents(mergedSubagent.allow_nested_subagents) ??
       false,
+    allow_fork_subagent:
+      normalizeAllowForkSubagent(mergedSubagent.allow_fork_subagent) ?? true,
     hide_default_subagent_footer:
       normalizeHideDefaultSubagentFooter(
         mergedSubagent.hide_default_subagent_footer,
@@ -360,11 +410,13 @@ function refreshConfiguredAgents(cwd: string, projectTrusted = true): void {
   maxActiveSubagents = settings.max_active_subagents;
   defaultTimeoutSeconds = settings.default_timeout_seconds ?? 180;
   allowNestedSubagents = settings.allow_nested_subagents ?? false;
+  allowForkSubagent = settings.allow_fork_subagent;
 }
 
 type ResolvedSubagentProfile = {
   profile: SubagentProfile;
   defaultSubagent: boolean;
+  forkCurrent: boolean;
 };
 
 function getCurrentModelReference(
@@ -387,8 +439,29 @@ function resolveSubagentProfile(
     ctx?.cwd ?? process.cwd(),
     projectSettingsAreTrusted(ctx),
   );
+  if (normalizedAgentName === BUILT_IN_FORK_AGENT_NAME) {
+    if (!allowForkSubagent) {
+      throw new Error(
+        "The built-in `fork` sub-agent is disabled. " +
+          "Set `pi-subagent.allow_fork_subagent` to true to enable it.",
+      );
+    }
+    const model = getCurrentModelReference(ctx);
+    if (!model) {
+      throw new Error(
+        "The built-in `fork` sub-agent needs an active model. Select a model before spawning.",
+      );
+    }
+    return {
+      profile: { model, when_to_use: FORK_AGENT_WHEN_TO_USE },
+      defaultSubagent: false,
+      forkCurrent: true,
+    };
+  }
   const profile = configuredAgents[normalizedAgentName];
-  if (profile) return { profile, defaultSubagent: false };
+  if (profile) {
+    return { profile, defaultSubagent: false, forkCurrent: false };
+  }
 
   if (normalizedAgentName === "default" && !hasAgentConfiguration) {
     const model = getCurrentModelReference(ctx);
@@ -397,12 +470,17 @@ function resolveSubagentProfile(
         "The default sub-agent needs an active model. Select a model before spawning.",
       );
     }
-    return { profile: { model }, defaultSubagent: true };
+    return {
+      profile: { model },
+      defaultSubagent: true,
+      forkCurrent: false,
+    };
   }
 
-  const availableAgents = hasAgentConfiguration
-    ? Object.keys(configuredAgents)
-    : ["default"];
+  const availableAgents = [
+    ...(hasAgentConfiguration ? Object.keys(configuredAgents) : ["default"]),
+    ...(allowForkSubagent ? [BUILT_IN_FORK_AGENT_NAME] : []),
+  ];
   const suffix =
     availableAgents.length > 0
       ? ` Available agents: ${availableAgents.join(", ")}`
@@ -423,21 +501,31 @@ function getConfiguredAgentEntries(
     projectSettingsAreTrusted(ctx),
   );
 
-  if (!hasAgentConfiguration) {
-    return [
-      {
-        name: "default",
-        profile: {
-          model: getCurrentModelReference(ctx) ?? "current model",
-          when_to_use: "Uses the current model and thinking level",
+  const entries = !hasAgentConfiguration
+    ? [
+        {
+          name: "default",
+          profile: {
+            model: getCurrentModelReference(ctx) ?? "current model",
+            when_to_use: "Uses the current model and thinking level",
+          },
         },
+      ]
+    : Object.entries(configuredAgents)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([name, profile]) => ({ name, profile }));
+
+  if (allowForkSubagent) {
+    entries.push({
+      name: BUILT_IN_FORK_AGENT_NAME,
+      profile: {
+        model: getCurrentModelReference(ctx) ?? "current model",
+        when_to_use: FORK_AGENT_WHEN_TO_USE,
       },
-    ];
+    });
   }
 
-  return Object.entries(configuredAgents)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, profile]) => ({ name, profile }));
+  return entries;
 }
 
 function getTaskTitle(task: string, maxLength = 80): string {
@@ -454,11 +542,40 @@ function getTaskTitle(task: string, maxLength = 80): string {
 }
 
 function formatSubagentPrompt(task: string, extraContext?: string): string {
-  const taskWithContext = !extraContext?.trim()
+  return `${EXTRA_SUBAGENT_INSTRUCTIONS}\n\n${formatTaskWithContext(task, extraContext)}\n\n${SUBAGENT_COMPLETION_INSTRUCTIONS}`;
+}
+
+function formatForkSubagentPrompt(task: string, extraContext?: string): string {
+  return `${FORKED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${FORKED_SUBAGENT_GUIDANCE}\n\n${FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS}`;
+}
+
+function formatTaskWithContext(task: string, extraContext?: string): string {
+  return !extraContext?.trim()
     ? task
     : `Additional context:\n${extraContext.trim()}\n\nTask:\n${task}`;
+}
 
-  return `${EXTRA_SUBAGENT_INSTRUCTIONS}\n\n${taskWithContext}\n\n${SUBAGENT_COMPLETION_INSTRUCTIONS}`;
+function registerForkSessionAffinityHooks(pi: ExtensionAPI): void {
+  const parentSessionId =
+    process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID?.trim();
+  if (!parentSessionId) return;
+
+  pi.on("before_provider_headers", (event, ctx) => {
+    const childSessionId = ctx.sessionManager.getSessionId();
+    for (const key of Object.keys(event.headers ?? {})) {
+      if (!FORK_SESSION_AFFINITY_HEADERS.has(key.toLowerCase())) continue;
+      if (event.headers[key] === childSessionId) {
+        event.headers[key] = parentSessionId;
+      }
+    }
+  });
+
+  pi.on("before_provider_request", (event, ctx) => {
+    const childSessionId = ctx.sessionManager.getSessionId();
+    if (!isRecord(event.payload)) return;
+    if (event.payload.prompt_cache_key !== childSessionId) return;
+    return { ...event.payload, prompt_cache_key: parentSessionId };
+  });
 }
 
 /** Format context tokens as zero-padded millions (e.g. `0.072Mt`), or undefined when none reported yet. */
@@ -612,6 +729,13 @@ function clearSubAgentShutdown(agent: SubAgent): void {
   agent.shutdownHandle = undefined;
 }
 
+function cleanupForkSource(agent: SubAgent): void {
+  const cleanup = agent.forkSourceCleanup;
+  if (!cleanup) return;
+  agent.forkSourceCleanup = undefined;
+  cleanup();
+}
+
 function recordActivity(agent: SubAgent, entry: string): void {
   const compact = entry.trim().slice(0, MAX_ACTIVITY_ENTRY_CHARS);
   if (!compact) return;
@@ -624,6 +748,7 @@ function recordActivity(agent: SubAgent, entry: string): void {
 
 function requestProcessShutdown(agent: SubAgent): void {
   clearSubAgentTimeout(agent);
+  cleanupForkSource(agent);
   if (agent.processExited || agent.shutdownHandle) return;
 
   try {
@@ -680,6 +805,7 @@ function terminateSubAgentWithoutNotification(
 ): void {
   clearSubAgentTimeout(agent);
   clearSubAgentShutdown(agent);
+  cleanupForkSource(agent);
   transitionAgentStatus(agent, "interrupted", action);
   agent.completionNotified = true;
   agent.process.kill();
@@ -973,6 +1099,110 @@ function handleSubAgentEvent(
   }
 }
 
+function assistantMessageHasToolCalls(message: unknown): boolean {
+  if (!isRecord(message) || message.role !== "assistant") return false;
+  return (
+    Array.isArray(message.content) &&
+    message.content.some(
+      (block) => isRecord(block) && block.type === "toolCall",
+    )
+  );
+}
+
+type PreparedForkSource = {
+  path: string;
+  parentSessionId: string;
+  cleanup: () => void;
+};
+
+function prepareCurrentSessionForkSource(
+  ctx: ExtensionContext,
+): PreparedForkSource {
+  if (!ctx.sessionManager.getSessionFile()) {
+    throw new Error(
+      "Cannot fork the current session because it is not persisted to disk. " +
+        "Start Pi without --no-session and send at least one message first.",
+    );
+  }
+
+  const leaf = ctx.sessionManager.getLeafEntry();
+  if (!leaf) {
+    throw new Error(
+      "Cannot fork the current session because it has no entries.",
+    );
+  }
+
+  const leafId =
+    leaf.type === "message" && assistantMessageHasToolCalls(leaf.message)
+      ? leaf.parentId
+      : leaf.id;
+  if (!leafId) {
+    throw new Error(
+      "Cannot fork the current session because it has no completed history yet.",
+    );
+  }
+
+  const entries = ctx.sessionManager.getBranch(leafId);
+  const header = ctx.sessionManager.getHeader();
+  if (!header || entries.length === 0) {
+    throw new Error(
+      "Cannot fork the current session because no persisted history is available.",
+    );
+  }
+
+  const parentSessionId = ctx.sessionManager.getSessionId();
+  const tempDir = mkdtempSync(join(tmpdir(), "pi-subagent-fork-"));
+  try {
+    const path = join(tempDir, "source.jsonl");
+    const lines = [header, ...entries]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n");
+    writeFileSync(path, `${lines}\n`, { mode: 0o600 });
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+    };
+    return { path, parentSessionId, cleanup };
+  } catch (error) {
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch {}
+    throw error;
+  }
+}
+
+type PreparedProfileFork = {
+  fork?: string;
+  forkCurrent: boolean;
+  parentSessionId?: string;
+  cleanup?: () => void;
+};
+
+function prepareProfileFork(
+  profile: SubagentProfile,
+  ctx: ExtensionContext,
+  forkCurrent = false,
+): PreparedProfileFork {
+  if (forkCurrent) {
+    const prepared = prepareCurrentSessionForkSource(ctx);
+    return {
+      fork: prepared.path,
+      forkCurrent: true,
+      parentSessionId: prepared.parentSessionId,
+      cleanup: prepared.cleanup,
+    };
+  }
+  if (profile.fork?.trim()) {
+    return { fork: profile.fork.trim(), forkCurrent: false };
+  }
+  return { forkCurrent: false };
+}
+
 function spawnSubAgent(
   task: string,
   model: string,
@@ -984,6 +1214,9 @@ function spawnSubAgent(
   cwd = process.cwd(),
   isDefaultSubagent = false,
   showDefaultSubagentFooter = false,
+  forkCleanup?: () => void,
+  forkCurrent = false,
+  forkParentSessionId?: string,
 ): SubAgent {
   const id = String(nextAgentId++);
 
@@ -991,18 +1224,37 @@ function spawnSubAgent(
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
-    PI_SUBAGENT_CHILD: "1",
   };
-  if (!allowNestedSubagents) {
-    childEnv.PI_SUBAGENT_DISABLE_RECURSION = "1";
+  if (forkCurrent) {
+    // Preserve the parent's child/recursion flags so the forked child registers
+    // exactly the same extension tools and keeps the cached prompt prefix.
+    childEnv.PI_SUBAGENT_FORK_CHILD = "1";
+    if (forkParentSessionId) {
+      childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID = forkParentSessionId;
+    } else {
+      delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+    }
+  } else {
+    delete childEnv.PI_SUBAGENT_FORK_CHILD;
+    delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+    childEnv.PI_SUBAGENT_CHILD = "1";
+    if (!allowNestedSubagents) {
+      childEnv.PI_SUBAGENT_DISABLE_RECURSION = "1";
+    }
   }
 
-  const proc = spawnProcess("pi", args, {
-    cwd,
-    stdio: ["pipe", "pipe", "pipe"],
-    detached: false,
-    env: childEnv,
-  });
+  let proc: ChildProcess;
+  try {
+    proc = spawnProcess("pi", args, {
+      cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: false,
+      env: childEnv,
+    });
+  } catch (error) {
+    forkCleanup?.();
+    throw error;
+  }
 
   const agent: SubAgent = {
     id,
@@ -1022,10 +1274,12 @@ function spawnSubAgent(
     lastAction: "starting",
     lastActivity: Date.now(),
     receivedEvent: false,
+    forkSourceCleanup: forkCleanup,
   };
 
   proc.on("error", (error) => {
     console.error(`Failed to spawn sub-agent ${id}:`, error);
+    cleanupForkSource(agent);
     agent.failureReason = "process_error";
     agent.lastAssistantError = error.message;
     transitionAgentStatus(agent, "error", error.message);
@@ -1065,6 +1319,7 @@ function spawnSubAgent(
   proc.on("exit", (code, signal) => {
     clearSubAgentTimeout(agent);
     clearSubAgentShutdown(agent);
+    cleanupForkSource(agent);
     agent.processExited = true;
     agent.exitCode = code ?? undefined;
 
@@ -1094,9 +1349,13 @@ function spawnSubAgent(
   });
 
   // Send the initial prompt
+  const useCompletionTool =
+    !forkCurrent || isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
   const prompt = JSON.stringify({
     type: "prompt",
-    message: formatSubagentPrompt(task, extraContext),
+    message: useCompletionTool
+      ? formatSubagentPrompt(task, extraContext)
+      : formatForkSubagentPrompt(task, extraContext),
   });
   proc.stdin?.write(prompt + "\n");
 
@@ -1826,6 +2085,10 @@ function renderSubagentCompletionMessage(
 }
 
 export default function (pi: ExtensionAPI) {
+  if (isTruthyEnv(process.env.PI_SUBAGENT_FORK_CHILD)) {
+    registerForkSessionAffinityHooks(pi);
+  }
+
   if (isTruthyEnv(process.env.PI_SUBAGENT_CHILD)) {
     pi.registerTool({
       name: "subagent_complete",
@@ -1874,6 +2137,23 @@ export default function (pi: ExtensionAPI) {
 
   if (isTruthyEnv(process.env.PI_SUBAGENT_DISABLE_RECURSION)) {
     return;
+  }
+
+  if (isTruthyEnv(process.env.PI_SUBAGENT_FORK_CHILD)) {
+    pi.on("tool_call", async (event) => {
+      if (
+        event.toolName.startsWith("subagent_") &&
+        event.toolName !== "subagent_complete"
+      ) {
+        return {
+          block: true,
+          reason:
+            event.toolName === "subagent_spawn"
+              ? "Forked sub-agents cannot spawn further sub-agents."
+              : "Forked sub-agents cannot use subagent tools.",
+        };
+      }
+    });
   }
 
   let fleetOpen = false;
@@ -2054,6 +2334,11 @@ export default function (pi: ExtensionAPI) {
             profile,
             pi.getThinkingLevel(),
           );
+          const preparedFork = prepareProfileFork(
+            profile,
+            ctx,
+            resolved.forkCurrent,
+          );
           const agent = spawnSubAgent(
             taskText,
             profile.model,
@@ -2061,10 +2346,13 @@ export default function (pi: ExtensionAPI) {
             thinkingLevel,
             profile.extra_context,
             manualTimeoutSeconds,
-            profile.fork,
+            preparedFork.fork,
             ctx.cwd,
             resolved.defaultSubagent,
             resolved.defaultSubagent && !hideDefaultSubagentFooter,
+            preparedFork.cleanup,
+            preparedFork.forkCurrent,
+            preparedFork.parentSessionId,
           );
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
 
@@ -2269,6 +2557,11 @@ export default function (pi: ExtensionAPI) {
         profile,
         pi.getThinkingLevel(),
       );
+      const preparedFork = prepareProfileFork(
+        profile,
+        ctx,
+        resolved.forkCurrent,
+      );
       const agent = spawnSubAgent(
         params.task,
         profile.model,
@@ -2276,10 +2569,13 @@ export default function (pi: ExtensionAPI) {
         thinkingLevel,
         profile.extra_context,
         manualTimeoutSeconds,
-        profile.fork,
+        preparedFork.fork,
         ctx.cwd,
         resolved.defaultSubagent,
         resolved.defaultSubagent && !hideDefaultSubagentFooter,
+        preparedFork.cleanup,
+        preparedFork.forkCurrent,
+        preparedFork.parentSessionId,
       );
 
       return {
@@ -2686,6 +2982,7 @@ export const __test = {
     maxActiveSubagents = undefined;
     defaultTimeoutSeconds = 180;
     allowNestedSubagents = false;
+    allowForkSubagent = true;
     sendCompletionMessage = null;
     spawnProcess = spawn;
   },

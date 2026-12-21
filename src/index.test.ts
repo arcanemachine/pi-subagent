@@ -1,7 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -15,6 +23,22 @@ import {
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createFakeChildProcess() {
+  const proc = new EventEmitter() as ChildProcess & EventEmitter;
+  (proc as any).stdout = new EventEmitter();
+  (proc as any).stderr = new EventEmitter();
+  const writes: string[] = [];
+  (proc as any).stdin = {
+    destroyed: false,
+    write(chunk: string) {
+      writes.push(chunk);
+    },
+    end() {},
+  };
+  (proc as any).kill = () => {};
+  return { proc, writes };
 }
 
 function assistantMessage(
@@ -89,6 +113,7 @@ test("deep merges global and trusted project sub-agent settings", () => {
       max_active_subagents: 5,
       default_timeout_seconds: undefined,
       allow_nested_subagents: false,
+      allow_fork_subagent: true,
       hide_default_subagent_footer: false,
       has_agent_configuration: true,
       agents: {
@@ -269,6 +294,521 @@ test("spawns configured thinking levels and inherits the parent per spawn", asyn
   }
 });
 
+test("reserves the fork agent name and rejects obsolete boolean fork settings", () => {
+  const agentDir = createAgentSettingsDir({});
+  const reservedCwd = createProjectSettings({
+    fork: { model: "provider/bad" },
+  });
+  const booleanForkCwd = createProjectSettings({
+    worker: { model: "provider/worker", fork: true },
+  });
+  const disabledCwd = mkdtempSync(join(tmpdir(), "pi-subagent-disabled-"));
+  mkdirSync(join(disabledCwd, ".pi"));
+  writeFileSync(
+    join(disabledCwd, ".pi", "settings.json"),
+    JSON.stringify({
+      "pi-subagent": {
+        allow_fork_subagent: false,
+        agents: { worker: { model: "provider/worker" } },
+      },
+    }),
+  );
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    assert.throws(
+      () => __test.getPiSubagentSettings(reservedCwd, true),
+      /agent name "fork" is reserved/,
+    );
+    assert.throws(
+      () => __test.getPiSubagentSettings(booleanForkCwd, true),
+      /boolean "fork" is not supported/,
+    );
+    assert.equal(
+      __test.getPiSubagentSettings(disabledCwd, true).allow_fork_subagent,
+      false,
+    );
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(reservedCwd, { recursive: true, force: true });
+    rmSync(booleanForkCwd, { recursive: true, force: true });
+    rmSync(disabledCwd, { recursive: true, force: true });
+  }
+});
+
+test("forks the active branch of the current session and cleans up its source", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({
+    worker: { model: "provider/worker" },
+  });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousChild = process.env.PI_SUBAGENT_CHILD;
+  const previousDisable = process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  const previousFork = process.env.PI_SUBAGENT_FORK_CHILD;
+  const previousForkParentSessionId =
+    process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_FORK_CHILD;
+  delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+
+  const header = {
+    type: "session",
+    version: 3,
+    id: "parent-session",
+    timestamp: "2024-12-03T14:00:00.000Z",
+    cwd,
+  };
+  const userEntry = {
+    type: "message",
+    id: "u1",
+    parentId: null,
+    timestamp: "2024-12-03T14:00:01.000Z",
+    message: { role: "user", content: [{ type: "text", text: "hello" }] },
+  };
+  const toolCallEntry = {
+    type: "message",
+    id: "a1",
+    parentId: "u1",
+    timestamp: "2024-12-03T14:00:02.000Z",
+    message: {
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: "call-1",
+          name: "subagent_spawn",
+          arguments: {},
+        },
+      ],
+      stopReason: "toolUse",
+    },
+  };
+  const abandonedEntry = {
+    type: "message",
+    id: "x1",
+    parentId: "u1",
+    timestamp: "2024-12-03T14:00:03.000Z",
+    message: { role: "assistant", content: [{ type: "text", text: "old" }] },
+  };
+  const sessionFile = join(cwd, "parent.jsonl");
+  const spawnCalls: Array<{
+    command: string;
+    args: string[];
+    options?: { cwd?: string; env?: NodeJS.ProcessEnv };
+  }> = [];
+  const { proc, writes } = createFakeChildProcess();
+  const tools: any[] = [];
+
+  __test.setSpawnProcess(((
+    command: string,
+    args: string[],
+    options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+  ) => {
+    spawnCalls.push({ command, args, options });
+    return proc;
+  }) as never);
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "high",
+    } as any);
+
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    assert.ok(spawnTool);
+    const result = await spawnTool.execute(
+      "call-current-fork",
+      { task: "inspect the current branch", agent: "fork" },
+      undefined,
+      undefined,
+      {
+        cwd,
+        isProjectTrusted: () => true,
+        model: { provider: "provider/current", id: "model-id" },
+        sessionManager: {
+          getSessionId: () => "parent-session",
+          getSessionFile: () => sessionFile,
+          getLeafId: () => "a1",
+          getLeafEntry: () => toolCallEntry,
+          getBranch: (leafId?: string) =>
+            leafId === "u1"
+              ? [userEntry]
+              : [userEntry, toolCallEntry, abandonedEntry],
+          getHeader: () => header,
+        },
+      },
+    );
+
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0]?.command, "pi");
+    const args = spawnCalls[0]?.args ?? [];
+    assert.deepEqual(args.slice(0, 2), ["--mode", "rpc"]);
+    assert.ok(!args.includes("--no-session"));
+    const forkIndex = args.indexOf("--fork");
+    assert.ok(forkIndex >= 0);
+    const forkSource = args[forkIndex + 1];
+    assert.ok(forkSource?.includes("pi-subagent-fork-"));
+    assert.deepEqual(args.slice(forkIndex + 2), [
+      "--model",
+      "provider/current/model-id",
+      "--thinking",
+      "high",
+    ]);
+    assert.deepEqual(
+      readFileSync(forkSource!, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+      [header, userEntry],
+    );
+    assert.equal(spawnCalls[0]?.options?.cwd, cwd);
+    assert.equal(spawnCalls[0]?.options?.env?.PI_SUBAGENT_FORK_CHILD, "1");
+    assert.equal(
+      spawnCalls[0]?.options?.env?.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+      "parent-session",
+    );
+    assert.equal(spawnCalls[0]?.options?.env?.PI_SUBAGENT_CHILD, undefined);
+    assert.equal(
+      spawnCalls[0]?.options?.env?.PI_SUBAGENT_DISABLE_RECURSION,
+      undefined,
+    );
+    assert.equal(result.details.model, "provider/current/model-id");
+    assert.equal(result.details.thinkingLevel, "high");
+
+    const prompt = JSON.parse(writes[0] ?? "{}").message as string;
+    assert.match(prompt, /the same assistant, forked into a parallel branch/i);
+    assert.match(
+      prompt,
+      /transcript above is the parent session's shared history/i,
+    );
+    assert.match(
+      prompt,
+      /do not treat the parent's last user message as your task/i,
+    );
+    assert.match(
+      prompt,
+      /cannot spawn or manage sub-agents or use subagent tools/i,
+    );
+    assert.match(prompt, /inspect the current branch/);
+    assert.match(prompt, /return the complete deliverable for the parent/i);
+    assert.ok(!prompt.includes("subagent_complete"));
+    assert.equal(result.details.defaultSubagent, false);
+
+    proc.emit("exit", 0, null);
+    assert.equal(existsSync(forkSource!), false);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+    else process.env.PI_SUBAGENT_CHILD = previousChild;
+    if (previousDisable === undefined)
+      delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+    else process.env.PI_SUBAGENT_DISABLE_RECURSION = previousDisable;
+    if (previousFork === undefined) delete process.env.PI_SUBAGENT_FORK_CHILD;
+    else process.env.PI_SUBAGENT_FORK_CHILD = previousFork;
+    if (previousForkParentSessionId === undefined)
+      delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+    else
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID =
+        previousForkParentSessionId;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("rejects current-session forks without a persisted session or active model", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({ worker: { model: "provider/worker" } });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const spawnCalls: unknown[] = [];
+  const tools: any[] = [];
+  __test.setSpawnProcess((() => {
+    spawnCalls.push(true);
+    return createFakeChildProcess().proc;
+  }) as never);
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "high",
+    } as any);
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    assert.ok(spawnTool);
+
+    await assert.rejects(
+      () =>
+        spawnTool.execute(
+          "call-unpersisted",
+          { task: "fork", agent: "fork" },
+          undefined,
+          undefined,
+          {
+            cwd,
+            model: { provider: "provider/current", id: "model-id" },
+            sessionManager: { getSessionFile: () => undefined },
+          },
+        ),
+      /not persisted to disk/,
+    );
+
+    await assert.rejects(
+      () =>
+        spawnTool.execute(
+          "call-no-model",
+          { task: "fork", agent: "fork" },
+          undefined,
+          undefined,
+          {
+            cwd,
+            sessionManager: { getSessionFile: () => join(cwd, "parent.jsonl") },
+          },
+        ),
+      /built-in `fork` sub-agent needs an active model/,
+    );
+    assert.equal(spawnCalls.length, 0);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("hides and rejects the built-in fork agent when disabled", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-fork-disabled-"));
+  mkdirSync(join(cwd, ".pi"));
+  writeFileSync(
+    join(cwd, ".pi", "settings.json"),
+    JSON.stringify({
+      "pi-subagent": {
+        allow_fork_subagent: false,
+        agents: { worker: { model: "provider/worker" } },
+      },
+    }),
+  );
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const tools: any[] = [];
+  const commands: any[] = [];
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand: (name: string, command: any) =>
+        commands.push({ name, command }),
+      registerMessageRenderer() {},
+      on: (event: string, handler: (event: any, ctx: any) => any) => {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      {
+        cwd,
+        isProjectTrusted: () => true,
+        model: { provider: "provider/current", id: "model-id" },
+        ui: { setStatus() {} },
+      },
+    );
+
+    const listTypesTool = tools.find(
+      (tool) => tool.name === "subagent_list_types",
+    );
+    assert.ok(listTypesTool);
+    const listed = await listTypesTool.execute(
+      "call-list-disabled",
+      {},
+      undefined,
+      undefined,
+      {
+        cwd,
+        isProjectTrusted: () => true,
+        model: { provider: "provider/current", id: "model-id" },
+      },
+    );
+    assert.ok(listed.content[0].text.includes("- worker"));
+    assert.ok(!listed.content[0].text.includes("- fork\n"));
+
+    const completions = commands
+      .find((entry) => entry.name === "subagent")
+      .command.getArgumentCompletions("");
+    assert.ok(completions.some((entry: any) => entry.value === "spawn:worker"));
+    assert.ok(!completions.some((entry: any) => entry.value === "spawn:fork"));
+
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    assert.ok(spawnTool);
+    await assert.rejects(
+      () =>
+        spawnTool.execute(
+          "call-disabled-fork",
+          { task: "fork", agent: "fork" },
+          undefined,
+          undefined,
+          {
+            cwd,
+            isProjectTrusted: () => true,
+            model: { provider: "provider/current", id: "model-id" },
+          },
+        ),
+      /built-in `fork` sub-agent is disabled/,
+    );
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("forked children keep the parent tool set and block recursive spawning", async () => {
+  __test.resetState();
+  const previousChild = process.env.PI_SUBAGENT_CHILD;
+  const previousDisable = process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  const previousFork = process.env.PI_SUBAGENT_FORK_CHILD;
+  const previousForkParentSessionId =
+    process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_FORK_CHILD;
+  delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+
+  const collect = () => {
+    const tools: any[] = [];
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on: (event: string, handler: (event: any) => any) => {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    return { tools, handlers };
+  };
+
+  try {
+    const parent = collect();
+    const parentNames = parent.tools.map((tool) => tool.name);
+    assert.ok(parentNames.includes("subagent_spawn"));
+    assert.ok(!parentNames.includes("subagent_complete"));
+    assert.equal(parent.handlers.get("before_provider_headers"), undefined);
+    assert.equal(parent.handlers.get("before_provider_request"), undefined);
+
+    process.env.PI_SUBAGENT_FORK_CHILD = "1";
+    process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID = "parent-session";
+    __test.resetState();
+    const forked = collect();
+    assert.deepEqual(
+      forked.tools.map((tool) => tool.name),
+      parentNames,
+    );
+
+    const handler = forked.handlers.get("tool_call")?.[0];
+    assert.ok(handler);
+    assert.deepEqual(await handler({ toolName: "subagent_spawn" }), {
+      block: true,
+      reason: "Forked sub-agents cannot spawn further sub-agents.",
+    });
+    assert.deepEqual(await handler({ toolName: "subagent_kill" }), {
+      block: true,
+      reason: "Forked sub-agents cannot use subagent tools.",
+    });
+    assert.deepEqual(await handler({ toolName: "subagent_status" }), {
+      block: true,
+      reason: "Forked sub-agents cannot use subagent tools.",
+    });
+    assert.equal(await handler({ toolName: "subagent_complete" }), undefined);
+    assert.equal(await handler({ toolName: "read" }), undefined);
+
+    const headersHandler = forked.handlers.get("before_provider_headers")?.[0];
+    assert.ok(headersHandler);
+    const childCtx = {
+      sessionManager: { getSessionId: () => "child-session" },
+    };
+    const headers: Record<string, string> = {
+      "x-opencode-session": "child-session",
+      "x-session-affinity": "child-session",
+      "x-client-request-id": "other-value",
+      "x-custom": "child-session",
+    };
+    await headersHandler({ headers }, childCtx);
+    assert.equal(headers["x-opencode-session"], "parent-session");
+    assert.equal(headers["x-session-affinity"], "parent-session");
+    assert.equal(headers["x-client-request-id"], "other-value");
+    assert.equal(headers["x-custom"], "child-session");
+
+    const requestHandler = forked.handlers.get("before_provider_request")?.[0];
+    assert.ok(requestHandler);
+    const replaced = await requestHandler(
+      {
+        payload: {
+          model: "deepseek",
+          messages: [],
+          prompt_cache_key: "child-session",
+        },
+      },
+      childCtx,
+    );
+    assert.deepEqual(replaced, {
+      model: "deepseek",
+      messages: [],
+      prompt_cache_key: "parent-session",
+    });
+    assert.equal(
+      await requestHandler(
+        { payload: { prompt_cache_key: "other" } },
+        childCtx,
+      ),
+      undefined,
+    );
+    assert.equal(await requestHandler({ payload: null }, childCtx), undefined);
+  } finally {
+    __test.resetState();
+    if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+    else process.env.PI_SUBAGENT_CHILD = previousChild;
+    if (previousDisable === undefined)
+      delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+    else process.env.PI_SUBAGENT_DISABLE_RECURSION = previousDisable;
+    if (previousFork === undefined) delete process.env.PI_SUBAGENT_FORK_CHILD;
+    else process.env.PI_SUBAGENT_FORK_CHILD = previousFork;
+    if (previousForkParentSessionId === undefined)
+      delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+    else
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID =
+        previousForkParentSessionId;
+  }
+});
+
 test("spawns configured fork sessions from the project cwd", async () => {
   __test.resetState();
   const cwd = createProjectSettings({
@@ -405,6 +945,7 @@ test("uses the current model for the built-in default sub-agent", async () => {
     assert.ok(
       completions.some((entry: any) => entry.value === "spawn:default"),
     );
+    assert.ok(completions.some((entry: any) => entry.value === "spawn:fork"));
 
     const result = await spawnTool.execute(
       "call-default",

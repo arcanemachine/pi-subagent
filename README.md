@@ -50,6 +50,14 @@ The default sub-agent uses the model and thinking level active in the current Pi
 
 The default type is available only when no custom agent types are configured. Once you add custom types, use their names instead.
 
+A built-in `fork` type is also available by default. It starts from the current session's active branch and inherits the current model and thinking level:
+
+```text
+/subagent spawn:fork Review these changes and report any problems
+```
+
+Unlike `default`, `fork` remains available alongside custom agent types. Set `allow_fork_subagent` to `false` to hide and disable it.
+
 For different models, instructions, or session forks, define one or more custom agent types in Pi's global `~/.pi/agent/settings.json`:
 
 ```json
@@ -75,16 +83,16 @@ You can also ask Pi to delegate work naturally, for example:
 
 ## Commands
 
-| Command                                              | Action                                  |
-| ---------------------------------------------------- | --------------------------------------- |
-| `/subagent`                                          | Open the live sub-agent fleet           |
-| `/subagent fleet`                                    | Open the same fleet window              |
-| `/subagent spawn:<agent> [timeout:<seconds>] <task>` | Start a configured sub-agent            |
-| `/subagent steer <id\|all> <guidance>`               | Redirect one or every running sub-agent |
-| `/subagent kill <id>`                                | Stop one running sub-agent              |
-| `/subagent killall`                                  | Stop every running sub-agent            |
+| Command                                              | Action                                   |
+| ---------------------------------------------------- | ---------------------------------------- |
+| `/subagent`                                          | Open the live sub-agent fleet            |
+| `/subagent fleet`                                    | Open the same fleet window               |
+| `/subagent spawn:<agent> [timeout:<seconds>] <task>` | Start a configured or built-in sub-agent |
+| `/subagent steer <id\|all> <guidance>`               | Redirect one or every running sub-agent  |
+| `/subagent kill <id>`                                | Stop one running sub-agent               |
+| `/subagent killall`                                  | Stop every running sub-agent             |
 
-Agent names are exact configuration keys. A spawn request cannot override the configured model or session fork.
+Agent names are exact configuration keys. `fork` is reserved for the built-in current-session fork type and cannot be configured under `agents`. A spawn request cannot override the configured model or session fork.
 
 ## Live fleet
 
@@ -138,7 +146,11 @@ Each entry under `agents` defines one agent type:
 
 Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi may clamp a level that the selected model does not support.
 
-A configured `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources.
+The built-in `fork` agent type starts the child from the current session's active branch and inherits the session's model and thinking level. It is enabled by default; set `allow_fork_subagent` to `false` to hide and disable it. The current session must be persisted to disk; ephemeral `--no-session` sessions, and sessions not yet persisted, cannot be forked.
+
+To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a current-session fork starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response and cannot spawn or manage sub-agents or use subagent tools.
+
+A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources.
 
 ### Runtime controls
 
@@ -147,6 +159,7 @@ A configured `fork` follows Pi's native `--fork` behavior. Relative paths are re
 | `max_active_subagents`         | Unlimited | Reject new spawns after the configured concurrency limit is reached      |
 | `default_timeout_seconds`      | `180`     | Give each child a default time budget and ask it to wrap up when reached |
 | `allow_nested_subagents`       | `false`   | Allow spawned children to use this extension's own sub-agent tools       |
+| `allow_fork_subagent`          | `true`    | Enable the built-in `fork` current-session sub-agent type                |
 | `hide_default_subagent_footer` | `false`   | Hide the reminder shown below default-agent spawn messages               |
 
 `max_active_subagents` accepts positive integers up to 100. Requests above the limit are rejected rather than queued.
@@ -159,11 +172,11 @@ Nested sub-agents are disabled by default to prevent unplanned recursive fan-out
 
 ## Completion and lifecycle
 
-Each child receives the child-only `subagent_complete` tool for returning its final deliverable. If it finishes with an ordinary final response instead, that response is used as a fallback. Empty, errored, aborted, or truncated responses are reported as failures rather than silently treated as complete.
+Ordinary children receive the child-only `subagent_complete` tool for returning their final deliverable. Current-session forks skip that extra tool to keep the parent's tool set and prompt cache intact; they return the deliverable as a normal final response. If any child finishes with an ordinary final response instead, that response is used as a fallback. Empty, errored, aborted, or truncated responses are reported as failures rather than silently treated as complete.
 
 Finished children leave active status automatically and remain available in the recent fleet history. Starting a new parent session stops the current children. Reloading the extension also stops them, but records an interruption message in the parent conversation so unfinished work is not mistaken for a task failure.
 
-Activity and response previews are kept in bounded memory. Each sub-agent runs as a separate Pi child process; configured forks preserve the source session context, while ordinary tasks do not create persistent sessions.
+Activity and response previews are kept in bounded memory. Each sub-agent runs as a separate Pi child process; forked agents preserve the source session context, while ordinary tasks do not create persistent sessions. Current-session forks use a temporary branch-only fork source that is removed after the child starts or exits.
 
 ## Development
 
