@@ -67,6 +67,7 @@ For different models, instructions, or session forks, define one or more custom 
       "research": {
         "model": "provider/model",
         "thinking_level": "high",
+        "reusable": true,
         "when_to_use": "Research, source gathering, and focused investigation",
         "extra_context": "Stay focused on your work. Do not expand scope."
       }
@@ -98,30 +99,33 @@ Agent names are exact configuration keys. `fork` is reserved for the built-in cu
 
 The fleet presents each sub-agent as a small, selectable Pi session. It shows the current activity, streamed response preview, elapsed time, context usage, and final result when available.
 
-| Key                     | Action                                       |
-| ----------------------- | -------------------------------------------- |
-| `↑` / `↓`, `j` / `k`    | Select a sub-agent                           |
-| `Page Up` / `Page Down` | Scroll the selected session                  |
-| `s`                     | Write guidance for the selected sub-agent    |
-| `x` / `X`               | Stop the selected sub-agent / all running    |
-| `r` / `R`               | Remove the selected result / all finished    |
-| `Escape`                | Cancel the current action or close the fleet |
+| Key                     | Action                                        |
+| ----------------------- | --------------------------------------------- |
+| `↑` / `↓`, `j` / `k`    | Select a sub-agent                            |
+| `Page Up` / `Page Down` | Scroll the selected session                   |
+| `s`                     | Steer a running agent or continue an idle one |
+| `x` / `X`               | Stop the selected sub-agent / all running     |
+| `r` / `R`               | Remove the selected result / all finished     |
+| `Escape`                | Cancel the current action or close the fleet  |
 
-Stopping and removal require confirmation. Starting and running agents can be steered or stopped; completed, errored, and stopped agents can be removed. The fleet retains the 20 most recent finished sessions without keeping their child processes alive.
+Stopping and removal require confirmation. Starting and running agents can be steered or stopped; idle reusable agents can be continued with `s` or stopped; completed, errored, and stopped agents can be removed. The fleet retains the 20 most recent finished sessions without keeping their child processes alive, while idle reusable agents stay live until stopped or the session ends.
 
 ## Agent tools
 
 These tools let Pi manage sub-agents from the conversation. You normally do not need to call them yourself.
 
-| Tool                  | Purpose                                                     |
-| --------------------- | ----------------------------------------------------------- |
-| `subagent_spawn`      | Start one configured sub-agent and return immediately       |
-| `subagent_list_types` | List configured agent types and their usage guidance        |
-| `subagent_steer`      | Send follow-up guidance to one running agent or all of them |
-| `subagent_status`     | Inspect structured live status when an update is needed     |
-| `subagent_kill`       | Stop one running sub-agent                                  |
+| Tool                  | Purpose                                                      |
+| --------------------- | ------------------------------------------------------------ |
+| `subagent_spawn`      | Start one configured sub-agent and return immediately        |
+| `subagent_continue`   | Continue an idle reusable agent with a direct follow-up task |
+| `subagent_list_types` | List configured agent types and their usage guidance         |
+| `subagent_steer`      | Send follow-up guidance to one running agent or all of them  |
+| `subagent_status`     | Inspect structured live status when an update is needed      |
+| `subagent_kill`       | Stop one running sub-agent                                   |
 
 Sub-agents report completion automatically. Pi should never poll for progress or completion by any means, including status checks, sleep commands, or wait loops; `subagent_status` remains available for a one-time inspection rather than repeated waiting.
+
+Reusable agents are advertised on spawn and completion. Use `subagent_continue` only for a direct follow-up to an idle reusable agent's existing task or context; use `subagent_spawn` for new or unrelated work.
 
 ## Configuration
 
@@ -136,13 +140,14 @@ Trusted project settings are deep-merged over global settings, including individ
 
 Each entry under `agents` defines one agent type:
 
-| Property         | Required | Description                                                             |
-| ---------------- | -------- | ----------------------------------------------------------------------- |
-| `model`          | Yes      | Exact `provider/model` used by the child                                |
-| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted  |
-| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion |
-| `extra_context`  | No       | Additional instructions prepended to every task for this agent type     |
-| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context     |
+| Property         | Required | Description                                                               |
+| ---------------- | -------- | ------------------------------------------------------------------------- |
+| `model`          | Yes      | Exact `provider/model` used by the child                                  |
+| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted    |
+| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion   |
+| `extra_context`  | No       | Additional instructions prepended to every task for this agent type       |
+| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context       |
+| `reusable`       | No       | Keep successful runs alive as idle for `subagent_continue`; default false |
 
 Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi may clamp a level that the selected model does not support.
 
@@ -150,7 +155,9 @@ The built-in `fork` agent type starts the child from the current session's activ
 
 To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a current-session fork starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response and cannot spawn or manage sub-agents or use subagent tools.
 
-A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources.
+A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`.
+
+Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `max_active_subagents` and are stopped when the parent session ends.
 
 ### Runtime controls
 
@@ -174,7 +181,7 @@ Nested sub-agents are disabled by default to prevent unplanned recursive fan-out
 
 Ordinary children receive the child-only `subagent_complete` tool for returning their final deliverable. Current-session forks skip that extra tool to keep the parent's tool set and prompt cache intact; they return the deliverable as a normal final response. If any child finishes with an ordinary final response instead, that response is used as a fallback. Empty, errored, aborted, or truncated responses are reported as failures rather than silently treated as complete.
 
-Finished children leave active status automatically and remain available in the recent fleet history. Starting a new parent session stops the current children. Reloading the extension also stops them, but records an interruption message in the parent conversation so unfinished work is not mistaken for a task failure.
+Successful reusable ordinary agents stay alive in `idle` status instead of exiting, and each `subagent_continue` run reports completion normally with the same agent ID. Non-reusable agents, fork agents, errored agents, and stopped agents leave active status and remain available in the recent fleet history. Starting a new parent session stops current children, including idle ones. Reloading the extension also stops them, but records an interruption message in the parent conversation so unfinished work is not mistaken for a task failure.
 
 Activity and response previews are kept in bounded memory. Each sub-agent runs as a separate Pi child process; forked agents preserve the source session context, while ordinary tasks do not create persistent sessions. Current-session forks use a temporary branch-only fork source that is removed after the child starts or exits.
 

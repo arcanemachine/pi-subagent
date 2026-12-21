@@ -19,7 +19,13 @@ export interface FleetAgentSummary {
   id: string;
   agentType?: string;
   model?: string;
-  status: "starting" | "running" | "completed" | "error" | "interrupted";
+  status:
+    | "starting"
+    | "running"
+    | "idle"
+    | "completed"
+    | "error"
+    | "interrupted";
   taskTitle: string;
   startTime: number;
   endTime?: number;
@@ -93,6 +99,7 @@ function formatAgentId(id: string): string {
 
 /** Combined right-side roster label: duration plus token count (`02m30s·0.072Mt`). */
 function formatRosterState(agent: FleetAgentSummary): string {
+  if (agent.status === "idle") return "(idle)";
   if (agent.status === "error") return "(error)";
   if (agent.status === "interrupted") return "(stopped)";
   const duration = formatDuration(agent);
@@ -109,7 +116,11 @@ function rosterRowWidth(agent: FleetAgentSummary): number {
 }
 
 function isSteerable(agent: FleetAgentSummary | undefined): boolean {
-  return agent?.status === "starting" || agent?.status === "running";
+  return (
+    agent?.status === "starting" ||
+    agent?.status === "running" ||
+    agent?.status === "idle"
+  );
 }
 
 function isFinished(agent: FleetAgentSummary | undefined): boolean {
@@ -119,6 +130,7 @@ function isFinished(agent: FleetAgentSummary | undefined): boolean {
 function statusGlyph(agent: FleetAgentSummary, theme: Theme): string {
   if (agent.status === "running") return theme.fg("accent", "●");
   if (agent.status === "starting") return theme.fg("muted", "◦");
+  if (agent.status === "idle") return theme.fg("success", "✓");
   if (agent.status === "completed") return theme.fg("success", "✓");
   if (agent.status === "interrupted") return theme.fg("warning", "■");
   return theme.fg("error", "✗");
@@ -699,7 +711,13 @@ export class SubagentFleetComponent implements Component, Focusable {
 
     if (this.mode === "steer") {
       const target = this.steerTargetId ?? "?";
-      const label = ` Steer ${target}: `;
+      const targetAgent = this.steerTargetId
+        ? this.source.getAgent(this.steerTargetId)
+        : undefined;
+      const label =
+        targetAgent?.status === "idle"
+          ? ` Continue ${target}: `
+          : ` Steer ${target}: `;
       const inputWidth = Math.max(1, innerWidth - visibleWidth(label));
       const inputLine = this.input.render(inputWidth)[0] ?? "";
       lines.push(
@@ -707,11 +725,14 @@ export class SubagentFleetComponent implements Component, Focusable {
       );
     } else {
       const selected = this.agents[this.selected];
-      const target = isSteerable(selected)
-        ? ` Press s to steer ${selected?.id}`
-        : selected
-          ? " Session finished"
-          : " No sub-agent session selected";
+      const target =
+        selected?.status === "idle"
+          ? ` Press s to continue ${selected.id}`
+          : isSteerable(selected)
+            ? ` Press s to steer ${selected?.id}`
+            : selected
+              ? " Session finished"
+              : " No sub-agent session selected";
       lines.push(
         border("│") +
           fit(this.theme.fg("dim", ` ›${target}`), innerWidth) +
@@ -726,8 +747,8 @@ export class SubagentFleetComponent implements Component, Focusable {
       this.mode === "steer"
         ? " Enter send · Esc cancel"
         : this.feedback
-          ? ` ${this.feedback} · ↑↓ agents · s steer · r remove · x stop · Esc close`
-          : ` ↑↓/jk agent · PgUp/PgDn session · s steer · r/R remove · x/X stop · Esc close · ${position}`;
+          ? ` ${this.feedback} · ↑↓ agents · s steer/continue · r remove · x stop · Esc close`
+          : ` ↑↓/jk agent · PgUp/PgDn session · s steer/continue · r/R remove · x/X stop · Esc close · ${position}`;
     lines.push(
       border("│") + fit(this.theme.fg("dim", footer), innerWidth) + border("│"),
     );

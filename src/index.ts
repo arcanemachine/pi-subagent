@@ -65,7 +65,14 @@ interface SubAgent {
   model?: string;
   thinkingLevel: ThinkingLevel;
   extraContext?: string;
-  status: "starting" | "running" | "completed" | "error" | "interrupted";
+  status:
+    | "starting"
+    | "running"
+    | "idle"
+    | "completed"
+    | "error"
+    | "interrupted";
+  reusable?: boolean;
   activity: string[];
   currentResponsePreview: string;
   lastAssistantText?: string;
@@ -142,6 +149,7 @@ type SubagentProfile = {
   when_to_use?: string;
   extra_context?: string;
   fork?: string;
+  reusable?: boolean;
 };
 
 type PiSubagentSettings = {
@@ -178,6 +186,10 @@ const FORKED_SUBAGENT_GUIDANCE = `Follow user constraints from the transcript th
 const FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS = `Do the requested task only; do not expand scope. If the task is too large, complete the highest-value slice and clearly state what remains.
 
 When finished or blocked, return the complete deliverable for the parent as your final response. The result may use normal Markdown and should include evidence, changed files, commands, or open questions only when relevant. Do not include planning or process narration.`;
+const CONTINUED_SUBAGENT_INTRO = `Follow-up task for the same sub-agent thread.
+
+Your earlier transcript is context from your previous work. Do not repeat completed work. Complete only the new follow-up assignment below:`;
+const CONTINUED_SUBAGENT_COMPLETION = `Follow earlier user constraints that still apply. When finished or blocked, call \`subagent_complete\` with the complete deliverable for the parent.`;
 const FORK_SESSION_AFFINITY_HEADERS = new Set([
   "x-opencode-session",
   "x-session-affinity",
@@ -349,6 +361,8 @@ function getPiSubagentSettings(
       typeof rawFork === "string" && rawFork.trim()
         ? rawFork.trim()
         : undefined;
+    const reusable =
+      typeof agentConfig.reusable === "boolean" ? agentConfig.reusable : false;
 
     const thinkingLevel = normalizeThinkingLevel(agentConfig.thinking_level);
     const whenToUse =
@@ -365,7 +379,7 @@ function getPiSubagentSettings(
       ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
       ...(whenToUse ? { when_to_use: whenToUse } : {}),
       ...(extraContext ? { extra_context: extraContext } : {}),
-      ...(fork ? { fork } : {}),
+      ...(fork ? { fork } : reusable ? { reusable: true } : {}),
     };
   }
 
@@ -549,6 +563,13 @@ function formatForkSubagentPrompt(task: string, extraContext?: string): string {
   return `${FORKED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${FORKED_SUBAGENT_GUIDANCE}\n\n${FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS}`;
 }
 
+function formatContinuedSubagentPrompt(
+  task: string,
+  extraContext?: string,
+): string {
+  return `${CONTINUED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${CONTINUED_SUBAGENT_COMPLETION}`;
+}
+
 function formatTaskWithContext(task: string, extraContext?: string): string {
   return !extraContext?.trim()
     ? task
@@ -596,7 +617,7 @@ function isAgentFinished(agent: SubAgent): boolean {
 function getSubagentStatusEmoji(status: SubAgent["status"]): string {
   if (status === "interrupted") return "🤖⚠️";
   if (status === "error") return "🤖❌";
-  if (status === "completed") return "🤖✅";
+  if (status === "completed" || status === "idle") return "🤖✅";
   return "🤖🚀";
 }
 
@@ -608,6 +629,7 @@ function transitionAgentStatus(
   const rank: Record<SubAgent["status"], number> = {
     starting: 0,
     running: 1,
+    idle: 2,
     completed: 2,
     error: 2,
     interrupted: 2,
@@ -626,6 +648,7 @@ function transitionAgentStatus(
   agent.lastStateChangeAt = Date.now();
 
   if (
+    nextStatus === "idle" ||
     nextStatus === "completed" ||
     nextStatus === "error" ||
     nextStatus === "interrupted"
@@ -668,7 +691,11 @@ function scheduleSubAgentTimeout(
     agent.timeoutWarningHandle = setTimeout(() => {
       agent.timeoutWarningHandle = undefined;
 
-      if (agent.status === "completed" || agent.status === "error") {
+      if (
+        agent.status === "idle" ||
+        agent.status === "completed" ||
+        agent.status === "error"
+      ) {
         return;
       }
 
@@ -686,7 +713,11 @@ function scheduleSubAgentTimeout(
   agent.timeoutHandle = setTimeout(() => {
     agent.timeoutHandle = undefined;
 
-    if (agent.status === "completed" || agent.status === "error") {
+    if (
+      agent.status === "idle" ||
+      agent.status === "completed" ||
+      agent.status === "error"
+    ) {
       return;
     }
 
@@ -701,7 +732,11 @@ function scheduleSubAgentTimeout(
       agent.timeoutEscalationHandle = setTimeout(() => {
         agent.timeoutEscalationHandle = undefined;
 
-        if (agent.status === "completed" || agent.status === "error") {
+        if (
+          agent.status === "idle" ||
+          agent.status === "completed" ||
+          agent.status === "error"
+        ) {
           return;
         }
 
@@ -838,15 +873,16 @@ function notifyAgentCompletion(
   options?: { triggerTurn?: boolean },
 ) {
   if (agent.completionNotified) return;
-  if (!isAgentFinished(agent)) return;
+  if (!isAgentFinished(agent) && agent.status !== "idle") return;
 
+  const isIdle = agent.status === "idle";
   const durationSec = Math.max(
     0,
     Math.round(((agent.endTime || Date.now()) - agent.startTime) / 1000),
   );
   const statusEmoji = getSubagentStatusEmoji(agent.status);
   const statusText =
-    agent.status === "completed"
+    agent.status === "completed" || isIdle
       ? "completed"
       : agent.status === "interrupted"
         ? "was interrupted"
@@ -869,12 +905,17 @@ function notifyAgentCompletion(
       : agent.status === "interrupted" && agent.interruptionReason === "reload"
         ? "\nreason: Extension reload intentionally terminated the child process (SIGTERM, commonly reported as exit 143). Its work may be incomplete; retry if still needed."
         : "";
+  const reusableNudge =
+    isIdle && agent.reusable
+      ? `\n\nAgent ${agent.id} is idle and reusable. Continue it with subagent_continue(${agent.id}, task) only for a direct follow-up to this work; spawn a new sub-agent for new tasks.`
+      : "";
 
   sendCompletionMessage?.(
     `${statusEmoji} Sub-agent ${agent.id} ${statusText} in ${durationSec}s` +
       ` | [${agent.agentType || "unknown"}] ${agent.taskTitle}${exitText}` +
       failureBlock +
-      resultBlock,
+      resultBlock +
+      reusableNudge,
     {
       agentId: agent.id,
       status: agent.status,
@@ -882,6 +923,7 @@ function notifyAgentCompletion(
       agentType: agent.agentType,
       model: agent.model,
       thinkingLevel: agent.thinkingLevel,
+      reusable: !!agent.reusable,
       durationSec,
       exitCode: agent.exitCode,
       timedOut: !!agent.timeoutNotified,
@@ -895,17 +937,25 @@ function notifyAgentCompletion(
     options,
   );
   agent.completionNotified = true;
+  if (isIdle) {
+    clearSubAgentTimeout(agent);
+    agent.timeoutAt = undefined;
+    updateSubAgentStatus();
+    return;
+  }
   requestProcessShutdown(agent);
   removeAgentFromTracking(agent.id);
 }
 
 function settleSubAgent(agent: SubAgent, completionAction: string): void {
-  if (isAgentFinished(agent)) return;
+  if (isAgentFinished(agent) || agent.status === "idle") return;
 
+  const successStatus =
+    agent.reusable && !agent.processExited ? "idle" : "completed";
   const toolResult = agent.completionResult?.trim();
   if (toolResult) {
     agent.completionResult = toolResult;
-    transitionAgentStatus(agent, "completed", completionAction);
+    transitionAgentStatus(agent, successStatus, completionAction);
     notifyAgentCompletion(agent);
     return;
   }
@@ -916,7 +966,7 @@ function settleSubAgent(agent: SubAgent, completionAction: string): void {
     agent.completionResult = fallbackResult;
     transitionAgentStatus(
       agent,
-      "completed",
+      successStatus,
       `${completionAction} (text fallback)`,
     );
     notifyAgentCompletion(agent);
@@ -1217,14 +1267,21 @@ function spawnSubAgent(
   forkCleanup?: () => void,
   forkCurrent = false,
   forkParentSessionId?: string,
+  reusable = false,
 ): SubAgent {
   const id = String(nextAgentId++);
+  const agentReusable = reusable && !fork && !forkCurrent;
 
   const args = buildSubAgentArgs(model, thinkingLevel, fork);
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
   };
+  if (agentReusable) {
+    childEnv.PI_SUBAGENT_KEEP_ALIVE = "1";
+  } else {
+    delete childEnv.PI_SUBAGENT_KEEP_ALIVE;
+  }
   if (forkCurrent) {
     // Preserve the parent's child/recursion flags so the forked child registers
     // exactly the same extension tools and keeps the cached prompt prefix.
@@ -1274,6 +1331,7 @@ function spawnSubAgent(
     lastAction: "starting",
     lastActivity: Date.now(),
     receivedEvent: false,
+    reusable: agentReusable,
     forkSourceCleanup: forkCleanup,
   };
 
@@ -1323,6 +1381,18 @@ function spawnSubAgent(
     agent.processExited = true;
     agent.exitCode = code ?? undefined;
 
+    if (agent.status === "idle") {
+      transitionAgentStatus(
+        agent,
+        "interrupted",
+        `process exited while idle${signal ? ` from ${signal}` : code !== undefined ? ` with code ${code}` : ""}`,
+      );
+      agent.completionNotified = true;
+      removeAgentFromTracking(agent.id);
+      updateSubAgentStatus();
+      return;
+    }
+
     if (!isAgentFinished(agent)) {
       if (
         agent.completionResult ||
@@ -1368,7 +1438,7 @@ function spawnSubAgent(
 
 function getActiveAgentCount(): number {
   return Array.from(activeAgents.values()).filter(
-    (agent) => !isAgentFinished(agent),
+    (agent) => agent.status === "starting" || agent.status === "running",
   ).length;
 }
 
@@ -1435,6 +1505,7 @@ function buildAgentStatusSnapshot(agent: SubAgent) {
     taskTitle: agent.taskTitle,
     agentType: agent.agentType || "(unknown)",
     model: agent.model || "(unknown)",
+    reusable: !!agent.reusable,
     durationSec,
     currentTool: agent.currentTool,
     lastAction: agent.lastAction,
@@ -1459,6 +1530,7 @@ function buildCompactAgentStatusSnapshot(agent: SubAgent) {
     id: snapshot.id,
     status: snapshot.status,
     agentType: snapshot.agentType,
+    reusable: snapshot.reusable,
     taskTitle: snapshot.taskTitle,
     durationSec: snapshot.durationSec,
     progressPercent: snapshot.progressPercent,
@@ -1479,6 +1551,7 @@ function buildStatusSummary() {
   const completedCount = agents.filter(
     (agent) => agent.status === "completed",
   ).length;
+  const idleCount = agents.filter((agent) => agent.status === "idle").length;
   const errorCount = agents.filter((agent) => agent.status === "error").length;
   const blockedCount = agents.filter(
     (agent) => !!getBlockedReason(agent),
@@ -1487,6 +1560,7 @@ function buildStatusSummary() {
   return {
     activeCount,
     queuedCount: 0,
+    idleCount,
     completedCount,
     errorCount,
     blockedCount,
@@ -1536,6 +1610,7 @@ function steerSubAgent(
   reason?:
     | "not_found"
     | "already_finished"
+    | "idle"
     | "stdin_unavailable"
     | "empty_message";
 } {
@@ -1551,6 +1626,10 @@ function steerSubAgent(
 
   if (isAgentFinished(agent)) {
     return { ok: false, reason: "already_finished" };
+  }
+
+  if (agent.status === "idle") {
+    return { ok: false, reason: "idle" };
   }
 
   if (!agent.process.stdin || agent.process.stdin.destroyed) {
@@ -1573,12 +1652,90 @@ function steerSubAgent(
   return { ok: true };
 }
 
+type ContinueSubAgentResult =
+  | { ok: true; agent: SubAgent }
+  | {
+      ok: false;
+      reason:
+        | "not_found"
+        | "not_reusable"
+        | "not_idle"
+        | "stdin_unavailable"
+        | "empty_task";
+    };
+
+function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
+  const trimmedTask = task.trim();
+  if (!trimmedTask) {
+    return { ok: false, reason: "empty_task" };
+  }
+
+  const agent = activeAgents.get(id);
+  if (!agent) {
+    return { ok: false, reason: "not_found" };
+  }
+
+  if (!agent.reusable) {
+    return { ok: false, reason: "not_reusable" };
+  }
+
+  if (agent.status !== "idle") {
+    return { ok: false, reason: "not_idle" };
+  }
+
+  if (
+    agent.processExited ||
+    !agent.process.stdin ||
+    agent.process.stdin.destroyed
+  ) {
+    return { ok: false, reason: "stdin_unavailable" };
+  }
+
+  clearSubAgentTimeout(agent);
+  agent.task = trimmedTask;
+  agent.taskTitle = getTaskTitle(trimmedTask);
+  agent.status = "starting";
+  agent.startTime = Date.now();
+  agent.endTime = undefined;
+  agent.lastAction = "continuing";
+  agent.lastActivity = Date.now();
+  agent.receivedEvent = false;
+  agent.currentTool = undefined;
+  agent.currentResponsePreview = "";
+  agent.progressPercent = undefined;
+  agent.progressBuffer = undefined;
+  agent.completionResult = undefined;
+  agent.completionNotified = false;
+  agent.pendingCompletionResult = undefined;
+  agent.pendingCompletionToolCallId = undefined;
+  agent.partialResult = undefined;
+  agent.lastAssistantText = undefined;
+  agent.lastAssistantStopReason = undefined;
+  agent.lastAssistantError = undefined;
+  agent.failureReason = undefined;
+  agent.interruptionReason = undefined;
+  agent.timeoutNotified = false;
+  agent.timeoutSeconds = undefined;
+  agent.timeoutAt = undefined;
+  recordActivity(agent, `📨 Parent guidance: ${trimmedTask}`);
+
+  const prompt = JSON.stringify({
+    type: "prompt",
+    message: formatContinuedSubagentPrompt(trimmedTask, agent.extraContext),
+  });
+  agent.process.stdin.write(prompt + "\n");
+  scheduleSubAgentTimeout(agent);
+  updateSubAgentStatus();
+  return { ok: true, agent };
+}
+
 type SteerDelivery = {
   agentId: string;
   sent: boolean;
   reason?:
     | "not_found"
     | "already_finished"
+    | "idle"
     | "stdin_unavailable"
     | "empty_message";
 };
@@ -1591,7 +1748,12 @@ type SteerAllSummary = {
 };
 
 function steerAllSubAgents(text: string): SteerAllSummary {
-  const deliveries = Array.from(activeAgents.keys()).map((agentId) => {
+  const targetedIds = Array.from(activeAgents.values())
+    .filter(
+      (agent) => agent.status === "starting" || agent.status === "running",
+    )
+    .map((agent) => agent.id);
+  const deliveries = targetedIds.map((agentId) => {
     const result = steerSubAgent(agentId, text);
     return result.ok
       ? { agentId, sent: true }
@@ -1609,6 +1771,7 @@ function steerAllSubAgents(text: string): SteerAllSummary {
 
 function describeSteerFailure(reason: SteerDelivery["reason"]): string {
   if (reason === "already_finished") return "already finished";
+  if (reason === "idle") return "idle (use subagent_continue)";
   if (reason === "stdin_unavailable") return "cannot receive guidance";
   if (reason === "empty_message") return "guidance is empty";
   return "not found";
@@ -1673,6 +1836,21 @@ function createFleetDataSource(): FleetDataSource {
       return agent ? toFleetAgentDetail(agent) : recentFleetAgents.get(id);
     },
     steer: (id, text) => {
+      const agent = activeAgents.get(id);
+      if (agent?.status === "idle") {
+        const result = continueSubAgent(id, text);
+        if (result.ok) {
+          return { ok: true, message: `Follow-up sent to ${id}.` };
+        }
+        const message =
+          result.reason === "empty_task"
+            ? "Follow-up task cannot be empty."
+            : result.reason === "not_idle"
+              ? `${id} is no longer idle.`
+              : `${id} cannot receive a follow-up task right now.`;
+        return { ok: false, message };
+      }
+
       const result = steerSubAgent(id, text);
       if (result.ok) {
         return { ok: true, message: `Guidance sent to ${id}.` };
@@ -1732,6 +1910,7 @@ type SubagentSpawnPresentation = {
   timeoutSeconds?: number;
   defaultSubagent?: boolean;
   showDefaultSubagentFooter?: boolean;
+  reusable?: boolean;
 };
 
 function buildSubagentSpawnDetails(agent: SubAgent): SubagentSpawnPresentation {
@@ -1743,6 +1922,7 @@ function buildSubagentSpawnDetails(agent: SubAgent): SubagentSpawnPresentation {
     timeoutSeconds: agent.timeoutSeconds,
     defaultSubagent: agent.isDefaultSubagent,
     showDefaultSubagentFooter: agent.showDefaultSubagentFooter,
+    reusable: !!agent.reusable,
   };
 }
 
@@ -1763,10 +1943,32 @@ function getDefaultSubagentFooter(
 }
 
 function formatSubagentSpawnMessage(agent: SubAgent): string {
-  return [
+  const lines = [
     SUBAGENT_PARENT_GUIDANCE,
     "",
     "🤖🚀 Sub-agent spawned",
+    "",
+    `Agent ID: ${agent.id}`,
+    `Agent type: ${agent.agentType || "(unknown)"}`,
+    `Timeout: ${formatSubagentTimeout(agent.timeoutSeconds)}`,
+    "",
+    "Task:",
+    agent.task,
+  ];
+  if (agent.reusable) {
+    lines.push(
+      "",
+      "Reusable: true. Continue this sub-agent only for a direct follow-up to this task; use subagent_spawn for new or unrelated work.",
+    );
+  }
+  return lines.join("\n");
+}
+
+function formatSubagentContinueMessage(agent: SubAgent): string {
+  return [
+    SUBAGENT_PARENT_GUIDANCE,
+    "",
+    "🤖🔁 Sub-agent continued",
     "",
     `Agent ID: ${agent.id}`,
     `Agent type: ${agent.agentType || "(unknown)"}`,
@@ -2120,12 +2322,17 @@ export default function (pi: ExtensionAPI) {
           throw new Error("A non-empty result is required before completing.");
         }
 
-        ctx.shutdown();
+        const keepAlive = isTruthyEnv(process.env.PI_SUBAGENT_KEEP_ALIVE);
+        if (!keepAlive) {
+          ctx.shutdown();
+        }
         return {
           content: [
             {
               type: "text",
-              text: "Result submitted. The child sub-agent will now exit.",
+              text: keepAlive
+                ? "Result submitted."
+                : "Result submitted. The child sub-agent will now exit.",
             },
           ],
           details: { completed: true },
@@ -2353,6 +2560,7 @@ export default function (pi: ExtensionAPI) {
             preparedFork.cleanup,
             preparedFork.forkCurrent,
             preparedFork.parentSessionId,
+            profile.reusable === true,
           );
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
 
@@ -2416,6 +2624,14 @@ export default function (pi: ExtensionAPI) {
           const result = steerSubAgent(targetId, text);
           if (result.ok) {
             ctx.ui.notify(`Sent guidance to sub-agent ${targetId}`, "info");
+            return;
+          }
+
+          if (result.reason === "idle") {
+            ctx.ui.notify(
+              `Sub-agent ${targetId} is idle. Use subagent_continue to send a follow-up task.`,
+              "warning",
+            );
             return;
           }
 
@@ -2483,7 +2699,7 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_spawn",
     label: "Spawn Sub-Agent",
     description:
-      "Spawn an available sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established.",
+      "Spawn a new sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established. Use this for new tasks; use `subagent_continue` only for a direct follow-up to an idle reusable agent.",
     promptGuidelines: [
       "Before the first spawn in a project or session, call `subagent_list_types` to establish the available types. Reuse that result unless the configuration or project context may have changed.",
       "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
@@ -2576,6 +2792,7 @@ export default function (pi: ExtensionAPI) {
         preparedFork.cleanup,
         preparedFork.forkCurrent,
         preparedFork.parentSessionId,
+        profile.reusable === true,
       );
 
       return {
@@ -2608,6 +2825,102 @@ export default function (pi: ExtensionAPI) {
       }
 
       return renderSubagentSpawnContent(details, expanded, theme, "toolOutput");
+    },
+  });
+
+  // Tool: Continue an idle reusable sub-agent
+  pi.registerTool({
+    name: "subagent_continue",
+    label: "Continue Sub-Agent",
+    description:
+      "Continue an idle reusable sub-agent with a follow-up assignment. Use only when the new work directly extends that agent's existing task or context, such as continuing the same research or reviewing changes it made. For new or unrelated work, use subagent_spawn instead. Do not reuse an agent just because it is idle.",
+    promptGuidelines: [
+      "Use `subagent_continue` only for a direct follow-up to an idle reusable sub-agent; spawn a new sub-agent for new or unrelated work.",
+      "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        agent_id: {
+          type: "string",
+          description: "Idle reusable sub-agent ID",
+        },
+        task: {
+          type: "string",
+          description:
+            "Self-contained follow-up assignment stating the expected deliverable.",
+        },
+      },
+      required: ["agent_id", "task"],
+    } as any,
+    async execute(
+      toolCallId,
+      params: { agent_id: string; task: string },
+      _signal,
+      _onUpdate,
+      _ctx,
+    ) {
+      const result = continueSubAgent(params.agent_id, params.task);
+      if (!result.ok) {
+        const message =
+          result.reason === "empty_task"
+            ? "Task cannot be empty."
+            : result.reason === "not_found"
+              ? `Sub-agent ${params.agent_id} not found.`
+              : result.reason === "not_reusable"
+                ? `Sub-agent ${params.agent_id} is not reusable. Spawn a new sub-agent for new tasks.`
+                : result.reason === "not_idle"
+                  ? `Sub-agent ${params.agent_id} is not idle. Wait for it to finish or use subagent_steer while it is running.`
+                  : `Sub-agent ${params.agent_id} cannot receive a follow-up task right now.`;
+        return {
+          content: [{ type: "text", text: message }],
+          isError: true,
+          details: {
+            continued: false,
+            reason: result.reason,
+            agentId: params.agent_id,
+          },
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: formatSubagentContinueMessage(result.agent),
+          },
+        ],
+        details: {
+          continued: true,
+          ...buildSubagentSpawnDetails(result.agent),
+          status: result.agent.status,
+        },
+      };
+    },
+    renderCall(_args: unknown, theme: Theme, context: { expanded: boolean }) {
+      if (!context.expanded) return new Text("", 0, 0);
+      return new Text(
+        theme.fg("toolTitle", theme.bold("subagent_continue")),
+        0,
+        0,
+      );
+    },
+    renderResult(
+      result: AgentToolResult<unknown>,
+      { expanded, isPartial }: ToolRenderResultOptions,
+      theme: Theme,
+      context: { isError: boolean },
+    ) {
+      if (isPartial) {
+        return new Text(theme.fg("muted", "🤖🔁 Continuing..."), 0, 0);
+      }
+      const text = getSubagentSpawnText(result.content as MessageContent);
+      const color: ThemeColor = context.isError ? "error" : "toolOutput";
+      if (!expanded) {
+        const firstLine = text.split("\n")[0] || text;
+        return new Text(theme.fg(color, firstLine), 0, 0);
+      }
+      return new Text(theme.fg(color, text || "(no output)"), 0, 0);
     },
   });
 
@@ -2764,13 +3077,15 @@ export default function (pi: ExtensionAPI) {
 
       if (!result.ok) {
         const message =
-          result.reason === "already_finished"
-            ? `Sub-agent ${params.agent_id} already finished. Start a new one to continue.`
-            : result.reason === "stdin_unavailable"
-              ? `Sub-agent ${params.agent_id} cannot receive messages right now.`
-              : result.reason === "empty_message"
-                ? "Message text cannot be empty"
-                : `Sub-agent ${params.agent_id} not found`;
+          result.reason === "idle"
+            ? `Sub-agent ${params.agent_id} is idle. Use subagent_continue to send a follow-up task.`
+            : result.reason === "already_finished"
+              ? `Sub-agent ${params.agent_id} already finished. Start a new one to continue.`
+              : result.reason === "stdin_unavailable"
+                ? `Sub-agent ${params.agent_id} cannot receive messages right now.`
+                : result.reason === "empty_message"
+                  ? "Message text cannot be empty"
+                  : `Sub-agent ${params.agent_id} not found`;
 
         return {
           content: [
@@ -2904,7 +3219,8 @@ export default function (pi: ExtensionAPI) {
       const lines = entries.map(({ name, profile }) => {
         const whenToUse = profile.when_to_use || "(not provided)";
         const thinkingLevel = profile.thinking_level || "inherit";
-        return `- ${name}\n  model: ${profile.model}\n  thinking_level: ${thinkingLevel}\n  when_to_use: ${whenToUse}`;
+        const reusable = profile.reusable && !profile.fork ? "true" : "false";
+        return `- ${name}\n  model: ${profile.model}\n  thinking_level: ${thinkingLevel}\n  reusable: ${reusable}\n  when_to_use: ${whenToUse}`;
       });
 
       return {
@@ -2919,6 +3235,7 @@ export default function (pi: ExtensionAPI) {
             name,
             model: profile.model,
             thinkingLevel: profile.thinking_level || "inherit",
+            reusable: !!(profile.reusable && !profile.fork),
             whenToUse: profile.when_to_use,
           })),
         },
@@ -2990,6 +3307,8 @@ export const __test = {
   extractAssistantMessageText,
   handleSubAgentEvent,
   settleSubAgent,
+  continueSubAgent,
+  getActiveAgentCount,
   recordActivity,
   interruptSubAgentForReload,
   terminateSubAgentWithoutNotification,

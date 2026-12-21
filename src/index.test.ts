@@ -1216,7 +1216,7 @@ test("formats spawn output for agents and users", async () => {
     assert.ok(spawnTool);
     assert.equal(
       spawnTool.description,
-      "Spawn an available sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established.",
+      "Spawn a new sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established. Use this for new tasks; use `subagent_continue` only for a direct follow-up to an idle reusable agent.",
     );
     assert.equal(
       spawnTool.parameters.properties.agent.description,
@@ -1864,12 +1864,14 @@ test("registers the supported command surface and steers all agents", async () =
   assert.equal(notifications[0]?.level, "warning");
 });
 
-test("child-only completion tool submits one result and requests shutdown", async () => {
+test("child-only completion tool submits one result and respects keep-alive", async () => {
   __test.resetState();
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const previousDisable = process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  const previousKeepAlive = process.env.PI_SUBAGENT_KEEP_ALIVE;
   process.env.PI_SUBAGENT_CHILD = "1";
   process.env.PI_SUBAGENT_DISABLE_RECURSION = "1";
+  delete process.env.PI_SUBAGENT_KEEP_ALIVE;
 
   try {
     const tools: any[] = [];
@@ -1891,13 +1893,314 @@ test("child-only completion tool submits one result and requests shutdown", asyn
     assert.equal(result.details.completed, true);
     assert.equal(result.terminate, true);
     assert.equal(shutdownCalls, 1);
+    assert.equal(
+      result.content[0].text,
+      "Result submitted. The child sub-agent will now exit.",
+    );
+
+    process.env.PI_SUBAGENT_KEEP_ALIVE = "1";
+    const sustained = await tools[0].execute(
+      "call-2",
+      { result: "finished but staying alive" },
+      undefined,
+      undefined,
+      { shutdown: () => shutdownCalls++ },
+    );
+
+    assert.equal(sustained.details.completed, true);
+    assert.equal(sustained.terminate, true);
+    assert.equal(shutdownCalls, 1);
+    assert.equal(sustained.content[0].text, "Result submitted.");
   } finally {
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
     if (previousDisable === undefined)
       delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
     else process.env.PI_SUBAGENT_DISABLE_RECURSION = previousDisable;
+    if (previousKeepAlive === undefined)
+      delete process.env.PI_SUBAGENT_KEEP_ALIVE;
+    else process.env.PI_SUBAGENT_KEEP_ALIVE = previousKeepAlive;
   }
+});
+
+test("parses reusable agents and keeps forked profiles one-shot", () => {
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": {
+      agents: {
+        research: { model: "provider/research", reusable: true },
+        worker: { model: "provider/worker", reusable: false },
+        snapshot: {
+          model: "provider/snapshot",
+          fork: "session-id",
+          reusable: true,
+        },
+      },
+    },
+  });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const settings = __test.getPiSubagentSettings("/tmp/no-project", true);
+    assert.equal(settings.agents?.research?.reusable, true);
+    assert.equal(settings.agents?.worker?.reusable, undefined);
+    assert.equal(settings.agents?.snapshot?.fork, "session-id");
+    assert.equal(settings.agents?.snapshot?.reusable, undefined);
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({
+    research: { model: "provider/research", reusable: true },
+    worker: { model: "provider/worker" },
+  });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousKeepAlive = process.env.PI_SUBAGENT_KEEP_ALIVE;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SUBAGENT_KEEP_ALIVE;
+
+  const spawnCalls: Array<{ env?: NodeJS.ProcessEnv }> = [];
+  const { proc, writes } = createFakeChildProcess();
+  const tools: any[] = [];
+  __test.setSpawnProcess(((
+    _command: string,
+    _args: string[],
+    options?: { env?: NodeJS.ProcessEnv },
+  ) => {
+    spawnCalls.push({ env: options?.env });
+    return proc;
+  }) as never);
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "high",
+    } as any);
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    assert.ok(spawnTool);
+    assert.ok(tools.some((tool) => tool.name === "subagent_continue"));
+
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+    };
+    const reusableResult = await spawnTool.execute(
+      "call-reusable",
+      { task: "investigate cache", agent: "research" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(spawnCalls[0]?.env?.PI_SUBAGENT_KEEP_ALIVE, "1");
+    assert.equal(reusableResult.details.reusable, true);
+    assert.match(
+      reusableResult.content[0].text,
+      /Reusable: true\. Continue this sub-agent only for a direct follow-up/,
+    );
+    const initialPrompt = JSON.parse(writes[0] ?? "{}").message as string;
+    assert.match(initialPrompt, /investigate cache/);
+    assert.doesNotMatch(initialPrompt, /reusable/i);
+
+    await spawnTool.execute(
+      "call-worker",
+      { task: "separate task", agent: "worker" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(spawnCalls[1]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousKeepAlive === undefined)
+      delete process.env.PI_SUBAGENT_KEEP_ALIVE;
+    else process.env.PI_SUBAGENT_KEEP_ALIVE = previousKeepAlive;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("reusable agents settle idle, report continuation, and accept follow-up tasks", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  let endCalls = 0;
+  const writes: string[] = [];
+  const process = {
+    kill() {},
+    stdin: {
+      destroyed: false,
+      write(chunk: string) {
+        writes.push(chunk);
+      },
+      end() {
+        endCalls++;
+      },
+    },
+  } as unknown as ChildProcess;
+  const agent = __test.addMockAgent("T-reuse", {
+    process,
+    reusable: true,
+  });
+
+  __test.handleSubAgentEvent(agent, {
+    type: "message_end",
+    message: assistantMessage("first result"),
+  });
+  __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+
+  assert.equal(agent.status, "idle");
+  assert.equal(endCalls, 0);
+  assert.equal(__test.getActiveAgentCount(), 0);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]?.content.includes("first result"));
+  assert.ok(sent[0]?.content.includes("idle and reusable"));
+  assert.ok(sent[0]?.content.includes(`subagent_continue(${agent.id}, task)`));
+  assert.equal(sent[0]?.details?.reusable, true);
+
+  const source = __test.createFleetDataSource();
+  assert.equal(source.getAgent(agent.id)?.status, "idle");
+
+  const continued = __test.continueSubAgent(
+    agent.id,
+    "follow up on first task",
+  );
+  assert.equal(continued.ok, true);
+  assert.equal(agent.status, "starting");
+  assert.equal(agent.task, "follow up on first task");
+  assert.equal(agent.completionNotified, false);
+  assert.equal(agent.completionResult, undefined);
+  assert.equal(writes.length, 1);
+  const continuedPrompt = JSON.parse(writes[0] ?? "{}").message as string;
+  assert.match(continuedPrompt, /Follow-up task for the same sub-agent thread/);
+  assert.match(continuedPrompt, /follow up on first task/);
+
+  __test.handleSubAgentEvent(agent, { type: "agent_start" });
+  assert.equal(agent.status, "running");
+  __test.handleSubAgentEvent(agent, {
+    type: "message_end",
+    message: assistantMessage("second result"),
+  });
+  __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+
+  assert.equal(agent.status, "idle");
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1]?.content.includes("second result"));
+  assert.ok(sent[1]?.content.includes("idle and reusable"));
+
+  const running = __test.addMockAgent("T-running", { reusable: true });
+  assert.deepEqual(__test.continueSubAgent(running.id, "follow up"), {
+    ok: false,
+    reason: "not_idle",
+  });
+  const nonReusable = __test.addMockAgent("T-non-reusable", {
+    status: "idle",
+    reusable: false,
+  });
+  assert.deepEqual(__test.continueSubAgent(nonReusable.id, "follow up"), {
+    ok: false,
+    reason: "not_reusable",
+  });
+  assert.deepEqual(__test.continueSubAgent("missing", "follow up"), {
+    ok: false,
+    reason: "not_found",
+  });
+  assert.deepEqual(__test.continueSubAgent(agent.id, " "), {
+    ok: false,
+    reason: "empty_task",
+  });
+  __test.resetState();
+});
+
+test("subagent_continue tool continues only idle reusable agents", async () => {
+  __test.resetState();
+  const tools: any[] = [];
+  extension({
+    registerTool: (tool: any) => tools.push(tool),
+    registerCommand() {},
+    registerMessageRenderer() {},
+    on() {},
+    sendMessage() {},
+    getThinkingLevel: () => "high",
+  } as any);
+  const continueTool = tools.find((tool) => tool.name === "subagent_continue");
+  assert.ok(continueTool);
+
+  const writes: string[] = [];
+  const process = {
+    kill() {},
+    stdin: {
+      destroyed: false,
+      write(chunk: string) {
+        writes.push(chunk);
+      },
+      end() {},
+    },
+  } as unknown as ChildProcess;
+  const idle = __test.addMockAgent("T-tool-idle", {
+    status: "idle",
+    reusable: true,
+    process,
+  });
+  const result = await continueTool.execute(
+    "call-continue",
+    { agent_id: idle.id, task: "check the next detail" },
+    undefined,
+    undefined,
+    undefined,
+  );
+  assert.equal(result.details.continued, true);
+  assert.equal(result.details.status, "starting");
+  assert.match(result.content[0].text, /Sub-agent continued/);
+  assert.match(result.content[0].text, /check the next detail/);
+  assert.match(JSON.parse(writes[0] ?? "{}").message, /check the next detail/);
+
+  const nonReusable = __test.addMockAgent("T-tool-nonreuse", {
+    status: "idle",
+    reusable: false,
+  });
+  const rejected = await continueTool.execute(
+    "call-continue-rejected",
+    { agent_id: nonReusable.id, task: "follow up" },
+    undefined,
+    undefined,
+    undefined,
+  );
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.details.reason, "not_reusable");
+  assert.match(rejected.content[0].text, /not reusable/i);
+  __test.resetState();
+});
+
+test("reusable agents that exited cannot remain idle", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const agent = __test.addMockAgent("T-reuse-exited", {
+    reusable: true,
+    processExited: true,
+  });
+
+  __test.handleSubAgentEvent(agent, {
+    type: "message_end",
+    message: assistantMessage("last words"),
+  });
+  __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+
+  assert.equal(agent.status, "completed");
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]?.content.includes("last words"));
+  assert.ok(!sent[0]?.content.includes("idle and reusable"));
+  __test.resetState();
 });
 
 test("timeout only escalates to parent", async () => {
@@ -2081,6 +2384,75 @@ test("fleet window renders bounded live details and steers the selected agent", 
     assert.ok(component.render(90).length <= 9);
     component.handleInput("\x1b");
     assert.equal(closed, true);
+  } finally {
+    component.dispose();
+  }
+});
+
+test("fleet window continues an idle reusable agent", () => {
+  const now = Date.now();
+  const agents: FleetAgentDetail[] = [
+    {
+      id: "idle-one",
+      agentType: "research",
+      model: "provider/research",
+      status: "idle",
+      taskTitle: "research task",
+      task: "Research the implementation",
+      startTime: now - 5000,
+      endTime: now - 1000,
+      activity: [],
+      currentResponsePreview: "",
+      completionResult: "Initial research result.",
+    },
+  ];
+  const steers: Array<{ id: string; text: string }> = [];
+  const source: FleetDataSource = {
+    listAgents: () =>
+      agents.map(
+        ({ task, activity, currentResponsePreview, ...agent }) => agent,
+      ),
+    getAgent: (id) => agents.find((agent) => agent.id === id),
+    steer: (id, text) => {
+      steers.push({ id, text });
+      return { ok: true, message: `Follow-up sent to ${id}.` };
+    },
+    remove: () => ({ ok: false, message: "Not finished." }),
+    removeAllFinished: () => ({ ok: true, message: "Removed all." }),
+    stop: (id) => ({ ok: true, message: `Stopped ${id}.` }),
+    stopAllRunning: () => ({ ok: true, message: "Stopped all." }),
+  };
+  const component = new SubagentFleetComponent(
+    { terminal: { rows: 24, columns: 90 }, requestRender() {} } as never,
+    {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as never,
+    source,
+    () => {},
+    60_000,
+  );
+
+  try {
+    let lines = component.render(90);
+    assert.ok(lines.some((line) => line.includes("(idle)")));
+    assert.ok(
+      lines.some((line) => line.includes("Press s to continue idle-one")),
+    );
+    component.handleInput("s");
+    assert.ok(
+      component.render(90).some((line) => line.includes("Continue idle-one:")),
+    );
+    for (const char of "Check the follow-up details")
+      component.handleInput(char);
+    component.handleInput("\r");
+    assert.deepEqual(steers, [
+      { id: "idle-one", text: "Check the follow-up details" },
+    ]);
+    assert.ok(
+      component.render(90).some((line) => line.includes("Follow-up sent")),
+    );
   } finally {
     component.dispose();
   }

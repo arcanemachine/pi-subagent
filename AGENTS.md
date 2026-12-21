@@ -29,5 +29,6 @@ Match existing commits:
 - Sub-agents run via `pi --mode rpc` with `--no-session` or `--fork`
 - Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key`, and block `subagent_*` calls except `subagent_complete` without changing the tool set
 - Fork prompts frame the child as the same assistant forked into a parallel branch; inherited history is background context only, not the assignment
+- Reusable ordinary agents (`reusable: true`, never forked) stay alive in `idle` after successful completion; `PI_SUBAGENT_KEEP_ALIVE=1` makes `subagent_complete` skip `ctx.shutdown()`, idle agents are excluded from `max_active_subagents`, and continuation sends a follow-up prompt over the same RPC process
 - Always kill processes on `session_before_switch` (reason: "new")
 - Widget updates use `ctx.ui.setWidget()` and `ctx.ui.setStatus()`
