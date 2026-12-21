@@ -184,6 +184,28 @@ test("builds persistent fork arguments without no-session", () => {
       "high",
     ],
   );
+  assert.deepEqual(
+    __test.buildSubAgentArgs(
+      "provider/model",
+      "low",
+      undefined,
+      ["read", "grep", "mcp__docs__*"],
+      ["bash", "edit", "write"],
+    ),
+    [
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--model",
+      "provider/model",
+      "--thinking",
+      "low",
+      "--tools",
+      "read,grep,mcp__docs__*",
+      "--exclude-tools",
+      "bash,edit,write",
+    ],
+  );
 });
 
 test("normalizes supported thinking levels and preserves explicit off", () => {
@@ -1927,12 +1949,18 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
   const agentDir = createAgentSettingsDir({
     "pi-subagent": {
       agents: {
-        research: { model: "provider/research", reusable: true },
+        research: {
+          model: "provider/research",
+          reusable: true,
+          tools: [" read ", "grep", "grep", "mcp__docs__*"],
+          exclude_tools: ["bash", "mcp__private__*"],
+        },
         worker: { model: "provider/worker", reusable: false },
         snapshot: {
           model: "provider/snapshot",
           fork: "session-id",
           reusable: true,
+          exclude_tools: ["write"],
         },
       },
     },
@@ -1942,9 +1970,20 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
   try {
     const settings = __test.getPiSubagentSettings("/tmp/no-project", true);
     assert.equal(settings.agents?.research?.reusable, true);
+    assert.deepEqual(settings.agents?.research?.tools, [
+      "read",
+      "grep",
+      "mcp__docs__*",
+    ]);
+    assert.deepEqual(settings.agents?.research?.exclude_tools, [
+      "bash",
+      "mcp__private__*",
+    ]);
     assert.equal(settings.agents?.worker?.reusable, undefined);
     assert.equal(settings.agents?.snapshot?.fork, "session-id");
     assert.equal(settings.agents?.snapshot?.reusable, undefined);
+    assert.deepEqual(settings.agents?.snapshot?.exclude_tools, ["write"]);
+    assert.equal(settings.agents?.snapshot?.tools, undefined);
   } finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
@@ -1952,11 +1991,67 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
   }
 });
 
+test("rejects invalid tool restriction configuration", () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const dirs: string[] = [];
+  const badConfigs: Array<{
+    config: Record<string, unknown>;
+    error: RegExp;
+  }> = [
+    {
+      config: { tools: "read,grep" },
+      error: /"tools" must be an array/,
+    },
+    {
+      config: { tools: ["read", 42] },
+      error: /"tools" entries must be non-empty strings/,
+    },
+    {
+      config: { tools: [] },
+      error: /"tools" must include at least one/,
+    },
+    {
+      config: { tools: ["read", "+grep"] },
+      error: /cannot mix tool names with \+name or -name/,
+    },
+    {
+      config: { tools: ["+mcp__*"] },
+      error: /must be exact names, not patterns/,
+    },
+    {
+      config: { exclude_tools: [" "] },
+      error: /"exclude_tools" entries must be non-empty strings/,
+    },
+  ];
+  try {
+    for (const { config, error } of badConfigs) {
+      const agentDir = createAgentSettingsDir({
+        "pi-subagent": { agents: { research: { model: "p/m", ...config } } },
+      });
+      dirs.push(agentDir);
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      assert.throws(
+        () => __test.getPiSubagentSettings("/tmp/no-project", true),
+        error,
+      );
+    }
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({});
   const cwd = createProjectSettings({
-    research: { model: "provider/research", reusable: true },
+    research: {
+      model: "provider/research",
+      reusable: true,
+      tools: ["read", "grep", "web_search"],
+      exclude_tools: ["bash", "edit", "write"],
+    },
     worker: { model: "provider/worker" },
   });
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -1964,15 +2059,15 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
   process.env.PI_CODING_AGENT_DIR = agentDir;
   delete process.env.PI_SUBAGENT_KEEP_ALIVE;
 
-  const spawnCalls: Array<{ env?: NodeJS.ProcessEnv }> = [];
+  const spawnCalls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
   const { proc, writes } = createFakeChildProcess();
   const tools: any[] = [];
   __test.setSpawnProcess(((
     _command: string,
-    _args: string[],
+    args: string[],
     options?: { env?: NodeJS.ProcessEnv },
   ) => {
-    spawnCalls.push({ env: options?.env });
+    spawnCalls.push({ args, env: options?.env });
     return proc;
   }) as never);
 
@@ -1988,12 +2083,36 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
     const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
     assert.ok(spawnTool);
     assert.ok(tools.some((tool) => tool.name === "subagent_continue"));
+    const listTypesTool = tools.find(
+      (tool) => tool.name === "subagent_list_types",
+    );
+    assert.ok(listTypesTool);
 
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
       model: { provider: "provider/current", id: "model-id" },
     };
+    const listed = await listTypesTool.execute(
+      "call-list",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(listed.content[0].text, /tools: read, grep, web_search/);
+    assert.match(listed.content[0].text, /exclude_tools: bash, edit, write/);
+    assert.deepEqual(listed.details.agents[0].tools, [
+      "read",
+      "grep",
+      "web_search",
+    ]);
+    assert.deepEqual(listed.details.agents[0].excludeTools, [
+      "bash",
+      "edit",
+      "write",
+    ]);
+
     const reusableResult = await spawnTool.execute(
       "call-reusable",
       { task: "investigate cache", agent: "research" },
@@ -2002,6 +2121,12 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
       ctx,
     );
     assert.equal(spawnCalls[0]?.env?.PI_SUBAGENT_KEEP_ALIVE, "1");
+    const toolFlag = spawnCalls[0]?.args.indexOf("--tools") ?? -1;
+    assert.ok(toolFlag >= 0);
+    assert.equal(spawnCalls[0]?.args[toolFlag + 1], "read,grep,web_search");
+    const excludeFlag = spawnCalls[0]?.args.indexOf("--exclude-tools") ?? -1;
+    assert.ok(excludeFlag >= 0);
+    assert.equal(spawnCalls[0]?.args[excludeFlag + 1], "bash,edit,write");
     assert.equal(reusableResult.details.reusable, true);
     assert.match(
       reusableResult.content[0].text,
@@ -2019,6 +2144,8 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
       ctx,
     );
     assert.equal(spawnCalls[1]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
+    assert.ok(!spawnCalls[1]?.args.includes("--tools"));
+    assert.ok(!spawnCalls[1]?.args.includes("--exclude-tools"));
   } finally {
     __test.resetState();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

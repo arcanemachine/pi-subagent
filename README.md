@@ -68,6 +68,7 @@ For different models, instructions, or session forks, define one or more custom 
         "model": "provider/model",
         "thinking_level": "high",
         "reusable": true,
+        "tools": ["read", "grep", "find", "ls"],
         "when_to_use": "Research, source gathering, and focused investigation",
         "extra_context": "Stay focused on your work. Do not expand scope."
       }
@@ -140,14 +141,16 @@ Trusted project settings are deep-merged over global settings, including individ
 
 Each entry under `agents` defines one agent type:
 
-| Property         | Required | Description                                                               |
-| ---------------- | -------- | ------------------------------------------------------------------------- |
-| `model`          | Yes      | Exact `provider/model` used by the child                                  |
-| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted    |
-| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion   |
-| `extra_context`  | No       | Additional instructions prepended to every task for this agent type       |
-| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context       |
-| `reusable`       | No       | Keep successful runs alive as idle for `subagent_continue`; default false |
+| Property         | Required | Description                                                                        |
+| ---------------- | -------- | ---------------------------------------------------------------------------------- |
+| `model`          | Yes      | Exact `provider/model` used by the child                                           |
+| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted             |
+| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion            |
+| `extra_context`  | No       | Additional instructions prepended to every task for this agent type                |
+| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context                |
+| `reusable`       | No       | Keep successful runs alive as idle for `subagent_continue`; default false          |
+| `tools`          | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries) |
+| `exclude_tools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)            |
 
 Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi may clamp a level that the selected model does not support.
 
@@ -158,6 +161,8 @@ To preserve the parent's prompt cache and provider routing affinity on the child
 A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`.
 
 Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `max_active_subagents` and are stopped when the parent session ends.
+
+Use `tools` to restrict an agent to an allowlist, or `exclude_tools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `exclude_tools` to block all MCP tools. Restrictions apply to ordinary and reusable agents and to string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
 
 ### Runtime controls
 

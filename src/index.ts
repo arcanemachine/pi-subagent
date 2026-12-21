@@ -150,6 +150,8 @@ type SubagentProfile = {
   extra_context?: string;
   fork?: string;
   reusable?: boolean;
+  tools?: string[];
+  exclude_tools?: string[];
 };
 
 type PiSubagentSettings = {
@@ -276,6 +278,55 @@ function normalizeHideDefaultSubagentFooter(raw: unknown): boolean | undefined {
   return raw;
 }
 
+function normalizeToolList(
+  raw: unknown,
+  field: "tools" | "exclude_tools",
+  agentName: string,
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error(
+      `Invalid pi-subagent configuration for agent "${agentName}": ` +
+        `"${field}" must be an array of tool names or patterns.`,
+    );
+  }
+
+  const entries: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error(
+        `Invalid pi-subagent configuration for agent "${agentName}": ` +
+          `"${field}" entries must be non-empty strings.`,
+      );
+    }
+    entries.push(value.trim());
+  }
+  if (entries.length === 0) {
+    throw new Error(
+      `Invalid pi-subagent configuration for agent "${agentName}": ` +
+        `"${field}" must include at least one tool name or pattern.`,
+    );
+  }
+
+  const unique = [...new Set(entries)];
+  const modifiers = unique.filter(
+    (entry) => entry.startsWith("+") || entry.startsWith("-"),
+  );
+  if (modifiers.length > 0 && modifiers.length !== unique.length) {
+    throw new Error(
+      `Invalid pi-subagent configuration for agent "${agentName}": ` +
+        `"${field}" cannot mix tool names with +name or -name entries.`,
+    );
+  }
+  if (modifiers.some((entry) => entry.includes("*"))) {
+    throw new Error(
+      `Invalid pi-subagent configuration for agent "${agentName}": ` +
+        `"${field}" +name or -name entries must be exact names, not patterns.`,
+    );
+  }
+  return unique;
+}
+
 function normalizeThinkingLevel(raw: unknown): ThinkingLevel | undefined {
   if (typeof raw !== "string") return undefined;
   const normalized = raw.trim().toLowerCase();
@@ -295,8 +346,10 @@ function buildSubAgentArgs(
   model: string,
   thinkingLevel: ThinkingLevel,
   fork?: string,
+  tools?: string[],
+  excludeTools?: string[],
 ): string[] {
-  return [
+  const args = [
     "--mode",
     "rpc",
     ...(fork ? ["--fork", fork] : ["--no-session"]),
@@ -305,6 +358,13 @@ function buildSubAgentArgs(
     "--thinking",
     thinkingLevel,
   ];
+  if (tools?.length) {
+    args.push("--tools", tools.join(","));
+  }
+  if (excludeTools?.length) {
+    args.push("--exclude-tools", excludeTools.join(","));
+  }
+  return args;
 }
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -363,6 +423,12 @@ function getPiSubagentSettings(
         : undefined;
     const reusable =
       typeof agentConfig.reusable === "boolean" ? agentConfig.reusable : false;
+    const tools = normalizeToolList(agentConfig.tools, "tools", agentName);
+    const excludeTools = normalizeToolList(
+      agentConfig.exclude_tools,
+      "exclude_tools",
+      agentName,
+    );
 
     const thinkingLevel = normalizeThinkingLevel(agentConfig.thinking_level);
     const whenToUse =
@@ -380,6 +446,8 @@ function getPiSubagentSettings(
       ...(whenToUse ? { when_to_use: whenToUse } : {}),
       ...(extraContext ? { extra_context: extraContext } : {}),
       ...(fork ? { fork } : reusable ? { reusable: true } : {}),
+      ...(tools ? { tools } : {}),
+      ...(excludeTools ? { exclude_tools: excludeTools } : {}),
     };
   }
 
@@ -1268,11 +1336,19 @@ function spawnSubAgent(
   forkCurrent = false,
   forkParentSessionId?: string,
   reusable = false,
+  tools?: string[],
+  excludeTools?: string[],
 ): SubAgent {
   const id = String(nextAgentId++);
   const agentReusable = reusable && !fork && !forkCurrent;
 
-  const args = buildSubAgentArgs(model, thinkingLevel, fork);
+  const args = buildSubAgentArgs(
+    model,
+    thinkingLevel,
+    fork,
+    tools,
+    excludeTools,
+  );
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
@@ -2561,6 +2637,8 @@ export default function (pi: ExtensionAPI) {
             preparedFork.forkCurrent,
             preparedFork.parentSessionId,
             profile.reusable === true,
+            profile.tools,
+            profile.exclude_tools,
           );
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
 
@@ -2793,6 +2871,8 @@ export default function (pi: ExtensionAPI) {
         preparedFork.forkCurrent,
         preparedFork.parentSessionId,
         profile.reusable === true,
+        profile.tools,
+        profile.exclude_tools,
       );
 
       return {
@@ -3220,7 +3300,15 @@ export default function (pi: ExtensionAPI) {
         const whenToUse = profile.when_to_use || "(not provided)";
         const thinkingLevel = profile.thinking_level || "inherit";
         const reusable = profile.reusable && !profile.fork ? "true" : "false";
-        return `- ${name}\n  model: ${profile.model}\n  thinking_level: ${thinkingLevel}\n  reusable: ${reusable}\n  when_to_use: ${whenToUse}`;
+        const toolLines = [
+          ...(profile.tools?.length
+            ? [`\n  tools: ${profile.tools.join(", ")}`]
+            : []),
+          ...(profile.exclude_tools?.length
+            ? [`\n  exclude_tools: ${profile.exclude_tools.join(", ")}`]
+            : []),
+        ].join("");
+        return `- ${name}\n  model: ${profile.model}\n  thinking_level: ${thinkingLevel}\n  reusable: ${reusable}${toolLines}\n  when_to_use: ${whenToUse}`;
       });
 
       return {
@@ -3236,6 +3324,10 @@ export default function (pi: ExtensionAPI) {
             model: profile.model,
             thinkingLevel: profile.thinking_level || "inherit",
             reusable: !!(profile.reusable && !profile.fork),
+            ...(profile.tools ? { tools: profile.tools } : {}),
+            ...(profile.exclude_tools
+              ? { excludeTools: profile.exclude_tools }
+              : {}),
             whenToUse: profile.when_to_use,
           })),
         },
