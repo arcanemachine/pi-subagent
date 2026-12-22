@@ -1665,16 +1665,35 @@ function buildStatusSummary() {
   };
 }
 
-function updateSubAgentStatus() {
-  if (!currentCtx) return;
-
-  const activeCount = getActiveAgentCount();
-  if (activeCount === 0) {
-    currentCtx.ui.setStatus("subagent", undefined);
-    return;
+function isStaleContextError(
+  error: unknown,
+  seen: Set<unknown> = new Set(),
+): boolean {
+  if (!(error instanceof Error) || seen.has(error)) return false;
+  seen.add(error);
+  if (
+    error.message.includes("ctx is stale after session replacement or reload")
+  ) {
+    return true;
   }
+  const cause = (error as { cause?: unknown }).cause;
+  return cause !== undefined && isStaleContextError(cause, seen);
+}
 
-  currentCtx.ui.setStatus("subagent", getStatusText());
+function updateSubAgentStatus() {
+  const ctx = currentCtx;
+  if (!ctx) return;
+
+  const status = getActiveAgentCount() === 0 ? undefined : getStatusText();
+  try {
+    ctx.ui.setStatus("subagent", status);
+  } catch (error) {
+    if (currentCtx === ctx && isStaleContextError(error)) {
+      currentCtx = null;
+      return;
+    }
+    throw error;
+  }
 }
 
 function killSubAgent(id: string): {
@@ -2463,26 +2482,47 @@ export default function (pi: ExtensionAPI) {
     details?: Record<string, unknown>,
     options?: { triggerTurn?: boolean },
   ) => {
-    const shouldTriggerTurn =
-      options?.triggerTurn !== false &&
-      !!currentCtx &&
-      currentCtx.isIdle() &&
-      !currentCtx.hasPendingMessages();
+    const agentId = String(details?.agentId ?? "unknown");
+    const logStaleDrop = (phase: "context" | "send") => {
+      console.error(
+        `pi-subagent: dropped completion message for ${agentId} after stale extension context (${phase})`,
+      );
+    };
 
-    pi.sendMessage(
-      {
-        customType: "subagent-complete",
-        content,
-        display: true,
-        details,
-      },
-      shouldTriggerTurn
-        ? {
-            triggerTurn: true,
-            deliverAs: "followUp",
-          }
-        : undefined,
-    );
+    let shouldTriggerTurn = false;
+    if (options?.triggerTurn !== false && currentCtx) {
+      const ctx = currentCtx;
+      try {
+        shouldTriggerTurn = ctx.isIdle() && !ctx.hasPendingMessages();
+      } catch (error) {
+        if (isStaleContextError(error)) {
+          if (currentCtx === ctx) currentCtx = null;
+          logStaleDrop("context");
+          return;
+        }
+        throw error;
+      }
+    }
+
+    try {
+      pi.sendMessage(
+        {
+          customType: "subagent-complete",
+          content,
+          display: true,
+          details,
+        },
+        shouldTriggerTurn
+          ? {
+              triggerTurn: true,
+              deliverAs: "followUp",
+            }
+          : undefined,
+      );
+    } catch (error) {
+      if (!isStaleContextError(error)) throw error;
+      logStaleDrop("send");
+    }
   };
 
   // Collapsible rendering for sub-agent messages. Collapsed shows a concise
@@ -3357,6 +3397,7 @@ export default function (pi: ExtensionAPI) {
   // that interruption without triggering a new turn. Other shutdown reasons
   // discard or replace the current session and should not emit completions.
   pi.on("session_shutdown", async (event) => {
+    currentCtx = null;
     for (const agent of Array.from(activeAgents.values())) {
       if (event.reason === "reload") {
         interruptSubAgentForReload(agent);
@@ -3412,6 +3453,7 @@ export const __test = {
     allowForkSubagent = true;
     sendCompletionMessage = null;
     spawnProcess = spawn;
+    currentCtx = null;
   },
 
   extractAssistantMessageText,
@@ -3429,6 +3471,7 @@ export const __test = {
   getPiSubagentSettings,
   buildSubAgentArgs,
   getStatusText,
+  updateSubAgentStatus,
 
   setDefaultTimeoutSeconds(seconds: number | undefined) {
     defaultTimeoutSeconds = seconds;

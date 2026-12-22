@@ -3160,3 +3160,441 @@ test("fleet stop actions preserve stopped sessions and require confirmation", ()
     component.dispose();
   }
 });
+
+test("ignores stale context updates after session replacement", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    let stale = false;
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      get ui() {
+        if (stale) {
+          throw new Error(
+            "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.",
+          );
+        }
+        return { setStatus() {} };
+      },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    stale = true;
+    __test.addMockAgent("T-stale");
+    assert.doesNotThrow(() => __test.updateSubAgentStatus());
+    assert.doesNotThrow(() => __test.updateSubAgentStatus());
+
+    let statusUpdates = 0;
+    const freshCtx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: {
+        setStatus() {
+          statusUpdates++;
+        },
+      },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, freshCtx);
+    const beforeShutdown = statusUpdates;
+    await handlers.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    assert.equal(
+      statusUpdates,
+      beforeShutdown,
+      "session_shutdown clears the context without status updates",
+    );
+    __test.addMockAgent("T-after-shutdown");
+    assert.doesNotThrow(() => __test.updateSubAgentStatus());
+    assert.equal(statusUpdates, beforeShutdown);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("drops completion messages when the extension context is stale", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const sent: unknown[] = [];
+  const errors: unknown[][] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args);
+  };
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage(message: unknown) {
+        sent.push(message);
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+      isIdle: () => {
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.",
+        );
+      },
+      hasPendingMessages: () => false,
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    const agent = __test.addMockAgent("T-stale-complete", {
+      status: "completed",
+      processExited: true,
+      exitCode: 0,
+    });
+    assert.doesNotThrow(() => __test.notifyAgentCompletion(agent));
+    assert.equal(sent.length, 0);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0][0]), /T-stale-complete.*\(context\)/);
+  } finally {
+    console.error = originalConsoleError;
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("drops completion messages when pi.sendMessage reports a stale context", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  let sendAttempts = 0;
+  const errors: unknown[][] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args);
+  };
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {
+        sendAttempts++;
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.",
+        );
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    const agent = __test.addMockAgent("T-stale-send", {
+      status: "completed",
+      processExited: true,
+      exitCode: 0,
+    });
+    assert.doesNotThrow(() => __test.notifyAgentCompletion(agent));
+    assert.equal(sendAttempts, 1);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0][0]), /T-stale-send.*\(send\)/);
+  } finally {
+    console.error = originalConsoleError;
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("propagates non-stale status and completion errors", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    let statusError = false;
+    let idleError = true;
+    let pendingError = false;
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: {
+        setStatus() {
+          if (statusError) throw new Error("status-boom");
+        },
+      },
+      isIdle: () => {
+        if (idleError) throw new Error("idle-boom");
+        return true;
+      },
+      hasPendingMessages: () => {
+        if (pendingError) throw new Error("pending-boom");
+        return false;
+      },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    statusError = true;
+    __test.addMockAgent("T-non-stale-status");
+    assert.throws(() => __test.updateSubAgentStatus(), /status-boom/);
+
+    const agent = __test.addMockAgent("T-non-stale-complete", {
+      status: "completed",
+      processExited: true,
+      exitCode: 0,
+    });
+    assert.throws(() => __test.notifyAgentCompletion(agent), /idle-boom/);
+
+    idleError = false;
+    pendingError = true;
+    const pendingAgent = __test.addMockAgent("T-non-stale-pending", {
+      status: "completed",
+      processExited: true,
+      exitCode: 0,
+    });
+    assert.throws(
+      () => __test.notifyAgentCompletion(pendingAgent),
+      /pending-boom/,
+    );
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("propagates non-stale sendMessage errors", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {
+        throw new Error("send-boom");
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    const agent = __test.addMockAgent("T-non-stale-send", {
+      status: "completed",
+      processExited: true,
+      exitCode: 0,
+    });
+    assert.throws(() => __test.notifyAgentCompletion(agent), /send-boom/);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("detects stale context errors wrapped in Error.cause and handles cycles", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    const stale = new Error(
+      "This extension ctx is stale after session replacement or reload.",
+    );
+    const wrapped = Object.assign(new Error("wrapped stale error"), {
+      cause: stale,
+    });
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: {
+        setStatus() {
+          throw wrapped;
+        },
+      },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    __test.addMockAgent("T-stale-cause");
+    assert.doesNotThrow(() => __test.updateSubAgentStatus());
+
+    const cyclic = new Error("status-boom");
+    (cyclic as Error & { cause?: unknown }).cause = cyclic;
+    let cyclicError: unknown = undefined;
+    const cyclicCtx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: {
+        setStatus() {
+          if (cyclicError) throw cyclicError;
+        },
+      },
+    };
+    await handlers.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      cyclicCtx,
+    );
+    __test.addMockAgent("T-cyclic");
+    cyclicError = cyclic;
+    assert.throws(() => __test.updateSubAgentStatus(), /status-boom/);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("resetState clears the active extension context", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    let statusUpdates = 0;
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: {
+        setStatus() {
+          statusUpdates++;
+        },
+      },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    __test.resetState();
+    statusUpdates = 0;
+    __test.addMockAgent("T-reset-context");
+    __test.updateSubAgentStatus();
+    assert.equal(statusUpdates, 0);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
