@@ -145,24 +145,44 @@ let timeoutEscalationDelayMs = 30000;
 
 type SubagentProfile = {
   model?: string;
-  thinking_level?: ThinkingLevel;
-  when_to_use?: string;
-  extra_context?: string;
+  thinkingLevel?: ThinkingLevel;
+  whenToUse?: string;
+  extraContext?: string;
   fork?: string;
   reusable?: boolean;
   tools?: string[];
-  exclude_tools?: string[];
+  excludeTools?: string[];
 };
 
 type PiSubagentSettings = {
   agents?: Record<string, SubagentProfile>;
-  max_active_subagents?: number;
-  default_timeout_seconds?: number;
-  allow_nested_subagents?: boolean;
-  allow_fork_subagent: boolean;
-  hide_default_subagent_footer?: boolean;
-  has_agent_configuration: boolean;
+  maxActiveSubagents?: number;
+  defaultTimeoutSeconds?: number;
+  allowNestedSubagents?: boolean;
+  allowForkSubagent: boolean;
+  hideDefaultSubagentFooter?: boolean;
+  hasAgentConfiguration: boolean;
 };
+
+const SUBAGENT_SETTING_KEYS = new Set([
+  "agents",
+  "maxActiveSubagents",
+  "defaultTimeoutSeconds",
+  "allowNestedSubagents",
+  "allowForkSubagent",
+  "hideDefaultSubagentFooter",
+]);
+
+const AGENT_PROFILE_KEYS = new Set([
+  "model",
+  "thinkingLevel",
+  "whenToUse",
+  "extraContext",
+  "fork",
+  "reusable",
+  "tools",
+  "excludeTools",
+]);
 
 const BUILT_IN_FORK_AGENT_NAME = "fork";
 const FORK_AGENT_WHEN_TO_USE =
@@ -278,9 +298,23 @@ function normalizeHideDefaultSubagentFooter(raw: unknown): boolean | undefined {
   return raw;
 }
 
+function rejectUnknownConfigKeys(
+  record: Record<string, unknown>,
+  allowedKeys: Set<string>,
+  agentName?: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (allowedKeys.has(key)) continue;
+    const context = agentName ? ` for agent "${agentName}"` : "";
+    throw new Error(
+      `Invalid pi-subagent configuration${context}: unknown key "${key}".`,
+    );
+  }
+}
+
 function normalizeToolList(
   raw: unknown,
-  field: "tools" | "exclude_tools",
+  field: "tools" | "excludeTools",
   agentName: string,
 ): string[] | undefined {
   if (raw === undefined) return undefined;
@@ -339,7 +373,7 @@ function resolveThinkingLevel(
   profile: SubagentProfile,
   parentThinkingLevel: ThinkingLevel,
 ): ThinkingLevel {
-  return profile.thinking_level ?? parentThinkingLevel;
+  return profile.thinkingLevel ?? parentThinkingLevel;
 }
 
 function buildSubAgentArgs(
@@ -392,6 +426,7 @@ function getPiSubagentSettings(
     ? projectSettings["pi-subagent"]
     : {};
   const mergedSubagent = deepMergeRecords(globalSubagent, projectSubagent);
+  rejectUnknownConfigKeys(mergedSubagent, SUBAGENT_SETTING_KEYS);
   const mergedAgentsValue = mergedSubagent.agents;
   const mergedAgents = isRecord(mergedAgentsValue) ? mergedAgentsValue : {};
   const normalizedAgents: Record<string, SubagentProfile> = {};
@@ -404,6 +439,7 @@ function getPiSubagentSettings(
       );
     }
     if (!isRecord(agentConfig)) continue;
+    rejectUnknownConfigKeys(agentConfig, AGENT_PROFILE_KEYS, agentName);
 
     const model =
       typeof agentConfig.model === "string" ? agentConfig.model.trim() : "";
@@ -424,50 +460,50 @@ function getPiSubagentSettings(
       typeof agentConfig.reusable === "boolean" ? agentConfig.reusable : false;
     const tools = normalizeToolList(agentConfig.tools, "tools", agentName);
     const excludeTools = normalizeToolList(
-      agentConfig.exclude_tools,
-      "exclude_tools",
+      agentConfig.excludeTools,
+      "excludeTools",
       agentName,
     );
 
-    const thinkingLevel = normalizeThinkingLevel(agentConfig.thinking_level);
+    const thinkingLevel = normalizeThinkingLevel(agentConfig.thinkingLevel);
     const whenToUse =
-      typeof agentConfig.when_to_use === "string"
-        ? agentConfig.when_to_use.trim()
+      typeof agentConfig.whenToUse === "string"
+        ? agentConfig.whenToUse.trim()
         : undefined;
     const extraContext =
-      typeof agentConfig.extra_context === "string"
-        ? agentConfig.extra_context.trim()
+      typeof agentConfig.extraContext === "string"
+        ? agentConfig.extraContext.trim()
         : undefined;
 
     normalizedAgents[agentName] = {
       ...(model ? { model } : {}),
-      ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
-      ...(whenToUse ? { when_to_use: whenToUse } : {}),
-      ...(extraContext ? { extra_context: extraContext } : {}),
+      ...(thinkingLevel ? { thinkingLevel: thinkingLevel } : {}),
+      ...(whenToUse ? { whenToUse: whenToUse } : {}),
+      ...(extraContext ? { extraContext: extraContext } : {}),
       ...(fork ? { fork } : reusable ? { reusable: true } : {}),
       ...(tools ? { tools } : {}),
-      ...(excludeTools ? { exclude_tools: excludeTools } : {}),
+      ...(excludeTools ? { excludeTools: excludeTools } : {}),
     };
   }
 
   return {
     agents: normalizedAgents,
-    max_active_subagents: normalizeMaxActiveSubagents(
-      mergedSubagent.max_active_subagents,
+    maxActiveSubagents: normalizeMaxActiveSubagents(
+      mergedSubagent.maxActiveSubagents,
     ),
-    default_timeout_seconds: normalizeDefaultTimeoutSeconds(
-      mergedSubagent.default_timeout_seconds,
+    defaultTimeoutSeconds: normalizeDefaultTimeoutSeconds(
+      mergedSubagent.defaultTimeoutSeconds,
     ),
-    allow_nested_subagents:
-      normalizeAllowNestedSubagents(mergedSubagent.allow_nested_subagents) ??
+    allowNestedSubagents:
+      normalizeAllowNestedSubagents(mergedSubagent.allowNestedSubagents) ??
       false,
-    allow_fork_subagent:
-      normalizeAllowForkSubagent(mergedSubagent.allow_fork_subagent) ?? true,
-    hide_default_subagent_footer:
+    allowForkSubagent:
+      normalizeAllowForkSubagent(mergedSubagent.allowForkSubagent) ?? true,
+    hideDefaultSubagentFooter:
       normalizeHideDefaultSubagentFooter(
-        mergedSubagent.hide_default_subagent_footer,
+        mergedSubagent.hideDefaultSubagentFooter,
       ) ?? false,
-    has_agent_configuration:
+    hasAgentConfiguration:
       mergedAgentsValue !== undefined &&
       (!isRecord(mergedAgentsValue) || Object.keys(mergedAgents).length > 0),
   };
@@ -486,12 +522,12 @@ function projectSettingsAreTrusted(
 function refreshConfiguredAgents(cwd: string, projectTrusted = true): void {
   const settings = getPiSubagentSettings(cwd, projectTrusted);
   configuredAgents = settings.agents || {};
-  hasAgentConfiguration = settings.has_agent_configuration;
-  hideDefaultSubagentFooter = settings.hide_default_subagent_footer ?? false;
-  maxActiveSubagents = settings.max_active_subagents;
-  defaultTimeoutSeconds = settings.default_timeout_seconds ?? 180;
-  allowNestedSubagents = settings.allow_nested_subagents ?? false;
-  allowForkSubagent = settings.allow_fork_subagent;
+  hasAgentConfiguration = settings.hasAgentConfiguration;
+  hideDefaultSubagentFooter = settings.hideDefaultSubagentFooter ?? false;
+  maxActiveSubagents = settings.maxActiveSubagents;
+  defaultTimeoutSeconds = settings.defaultTimeoutSeconds ?? 180;
+  allowNestedSubagents = settings.allowNestedSubagents ?? false;
+  allowForkSubagent = settings.allowForkSubagent;
 }
 
 type ResolvedSubagentProfile = {
@@ -524,7 +560,7 @@ function resolveSubagentProfile(
     if (!allowForkSubagent) {
       throw new Error(
         "The built-in `fork` sub-agent is disabled. " +
-          "Set `pi-subagent.allow_fork_subagent` to true to enable it.",
+          "Set `pi-subagent.allowForkSubagent` to true to enable it.",
       );
     }
     const model = getCurrentModelReference(ctx);
@@ -534,7 +570,7 @@ function resolveSubagentProfile(
       );
     }
     return {
-      profile: { model, when_to_use: FORK_AGENT_WHEN_TO_USE },
+      profile: { model, whenToUse: FORK_AGENT_WHEN_TO_USE },
       defaultSubagent: false,
       forkCurrent: true,
     };
@@ -605,7 +641,7 @@ function getConfiguredAgentEntries(
           name: "default",
           profile: {
             model: getCurrentModelReference(ctx) ?? "current model",
-            when_to_use: "Uses the current model and thinking level",
+            whenToUse: "Uses the current model and thinking level",
           },
         },
       ]
@@ -618,7 +654,7 @@ function getConfiguredAgentEntries(
       name: BUILT_IN_FORK_AGENT_NAME,
       profile: {
         model: getCurrentModelReference(ctx) ?? "current model",
-        when_to_use: FORK_AGENT_WHEN_TO_USE,
+        whenToUse: FORK_AGENT_WHEN_TO_USE,
       },
     });
   }
@@ -2609,7 +2645,7 @@ export default function (pi: ExtensionAPI) {
           value: `spawn:${agentType}`,
           label:
             `spawn:${agentType} <task> — ` +
-            (profile.when_to_use ||
+            (profile.whenToUse ||
               `Uses ${profile.model ?? "the current model"}`),
         }),
       );
@@ -2684,7 +2720,7 @@ export default function (pi: ExtensionAPI) {
             profile.model,
             agentType,
             thinkingLevel,
-            profile.extra_context,
+            profile.extraContext,
             manualTimeoutSeconds,
             preparedFork.fork,
             ctx.cwd,
@@ -2695,7 +2731,7 @@ export default function (pi: ExtensionAPI) {
             preparedFork.parentSessionId,
             profile.reusable === true,
             profile.tools,
-            profile.exclude_tools,
+            profile.excludeTools,
           );
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
 
@@ -2918,7 +2954,7 @@ export default function (pi: ExtensionAPI) {
         profile.model,
         params.agent,
         thinkingLevel,
-        profile.extra_context,
+        profile.extraContext,
         manualTimeoutSeconds,
         preparedFork.fork,
         ctx.cwd,
@@ -2929,7 +2965,7 @@ export default function (pi: ExtensionAPI) {
         preparedFork.parentSessionId,
         profile.reusable === true,
         profile.tools,
-        profile.exclude_tools,
+        profile.excludeTools,
       );
 
       return {
@@ -3354,19 +3390,19 @@ export default function (pi: ExtensionAPI) {
       }
 
       const lines = entries.map(({ name, profile }) => {
-        const whenToUse = profile.when_to_use || "(not provided)";
+        const whenToUse = profile.whenToUse || "(not provided)";
         const model = profile.model || "inherit";
-        const thinkingLevel = profile.thinking_level || "inherit";
+        const thinkingLevel = profile.thinkingLevel || "inherit";
         const reusable = profile.reusable && !profile.fork ? "true" : "false";
         const toolLines = [
           ...(profile.tools?.length
             ? [`\n  tools: ${profile.tools.join(", ")}`]
             : []),
-          ...(profile.exclude_tools?.length
-            ? [`\n  exclude_tools: ${profile.exclude_tools.join(", ")}`]
+          ...(profile.excludeTools?.length
+            ? [`\n  excludeTools: ${profile.excludeTools.join(", ")}`]
             : []),
         ].join("");
-        return `- ${name}\n  model: ${model}\n  thinking_level: ${thinkingLevel}\n  reusable: ${reusable}${toolLines}\n  when_to_use: ${whenToUse}`;
+        return `- ${name}\n  model: ${model}\n  thinkingLevel: ${thinkingLevel}\n  reusable: ${reusable}${toolLines}\n  whenToUse: ${whenToUse}`;
       });
 
       return {
@@ -3380,13 +3416,13 @@ export default function (pi: ExtensionAPI) {
           agents: entries.map(({ name, profile }) => ({
             name,
             model: profile.model ?? "inherit",
-            thinkingLevel: profile.thinking_level || "inherit",
+            thinkingLevel: profile.thinkingLevel || "inherit",
             reusable: !!(profile.reusable && !profile.fork),
             ...(profile.tools ? { tools: profile.tools } : {}),
-            ...(profile.exclude_tools
-              ? { excludeTools: profile.exclude_tools }
+            ...(profile.excludeTools
+              ? { excludeTools: profile.excludeTools }
               : {}),
-            whenToUse: profile.when_to_use,
+            whenToUse: profile.whenToUse,
           })),
         },
       };

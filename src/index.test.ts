@@ -85,13 +85,13 @@ function createAgentSettingsDir(settings: Record<string, unknown>): string {
 test("deep merges global and trusted project sub-agent settings", () => {
   const agentDir = createAgentSettingsDir({
     "pi-subagent": {
-      max_active_subagents: 5,
+      maxActiveSubagents: 5,
       agents: {
         global: {
           model: "provider/global",
-          thinking_level: "high",
-          when_to_use: "global guidance",
-          extra_context: "global context",
+          thinkingLevel: "high",
+          whenToUse: "global guidance",
+          extraContext: "global context",
           fork: "global-session",
         },
         retained: { model: "provider/retained" },
@@ -100,7 +100,7 @@ test("deep merges global and trusted project sub-agent settings", () => {
   });
   const cwd = createProjectSettings({
     global: {
-      extra_context: "project context",
+      extraContext: "project context",
       fork: "project-session",
     },
     project: { model: "provider/project" },
@@ -110,18 +110,18 @@ test("deep merges global and trusted project sub-agent settings", () => {
 
   try {
     assert.deepEqual(__test.getPiSubagentSettings(cwd, true), {
-      max_active_subagents: 5,
-      default_timeout_seconds: undefined,
-      allow_nested_subagents: false,
-      allow_fork_subagent: true,
-      hide_default_subagent_footer: false,
-      has_agent_configuration: true,
+      maxActiveSubagents: 5,
+      defaultTimeoutSeconds: undefined,
+      allowNestedSubagents: false,
+      allowForkSubagent: true,
+      hideDefaultSubagentFooter: false,
+      hasAgentConfiguration: true,
       agents: {
         global: {
           model: "provider/global",
-          thinking_level: "high",
-          when_to_use: "global guidance",
-          extra_context: "project context",
+          thinkingLevel: "high",
+          whenToUse: "global guidance",
+          extraContext: "project context",
           fork: "project-session",
         },
         retained: { model: "provider/retained" },
@@ -132,9 +132,9 @@ test("deep merges global and trusted project sub-agent settings", () => {
     assert.deepEqual(__test.getPiSubagentSettings(cwd, false).agents, {
       global: {
         model: "provider/global",
-        thinking_level: "high",
-        when_to_use: "global guidance",
-        extra_context: "global context",
+        thinkingLevel: "high",
+        whenToUse: "global guidance",
+        extraContext: "global context",
         fork: "global-session",
       },
       retained: { model: "provider/retained" },
@@ -144,6 +144,47 @@ test("deep merges global and trusted project sub-agent settings", () => {
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(agentDir, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("rejects unknown configuration keys", () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const dirs: string[] = [];
+  const cases = [
+    {
+      settings: { "pi-subagent": { max_active_subagents: 5 } },
+      error: /unknown key "max_active_subagents"/,
+    },
+    {
+      settings: {
+        "pi-subagent": {
+          agents: {
+            research: { model: "provider/research", exclude_tools: [] },
+          },
+        },
+      },
+      error: /for agent "research": unknown key "exclude_tools"/,
+    },
+    {
+      settings: { "pi-subagent": { typoSetting: true } },
+      error: /unknown key "typoSetting"/,
+    },
+  ];
+
+  try {
+    for (const { settings, error } of cases) {
+      const agentDir = createAgentSettingsDir(settings);
+      dirs.push(agentDir);
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      assert.throws(
+        () => __test.getPiSubagentSettings("/tmp/no-project", true),
+        error,
+      );
+    }
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -222,7 +263,7 @@ test("normalizes supported thinking levels and preserves explicit off", () => {
   );
   assert.equal(
     __test.resolveThinkingLevel(
-      { model: "provider/model", thinking_level: "off" },
+      { model: "provider/model", thinkingLevel: "off" },
       "high",
     ),
     "off",
@@ -235,10 +276,10 @@ test("spawns configured thinking levels and inherits the parent per spawn", asyn
   const cwd = createProjectSettings({
     configured: {
       model: "provider/configured",
-      thinking_level: "high",
+      thinkingLevel: "high",
     },
     inherited: { model: "provider/inherited" },
-    disabled: { model: "provider/disabled", thinking_level: "off" },
+    disabled: { model: "provider/disabled", thinkingLevel: "off" },
   });
   const spawnCalls: Array<{
     command: string;
@@ -330,7 +371,7 @@ test("reserves the fork agent name and rejects obsolete boolean fork settings", 
     join(disabledCwd, ".pi", "settings.json"),
     JSON.stringify({
       "pi-subagent": {
-        allow_fork_subagent: false,
+        allowForkSubagent: false,
         agents: { worker: { model: "provider/worker" } },
       },
     }),
@@ -348,7 +389,7 @@ test("reserves the fork agent name and rejects obsolete boolean fork settings", 
       /boolean "fork" is not supported/,
     );
     assert.equal(
-      __test.getPiSubagentSettings(disabledCwd, true).allow_fork_subagent,
+      __test.getPiSubagentSettings(disabledCwd, true).allowForkSubagent,
       false,
     );
   } finally {
@@ -623,7 +664,7 @@ test("hides and rejects the built-in fork agent when disabled", async () => {
     join(cwd, ".pi", "settings.json"),
     JSON.stringify({
       "pi-subagent": {
-        allow_fork_subagent: false,
+        allowForkSubagent: false,
         agents: { worker: { model: "provider/worker" } },
       },
     }),
@@ -833,6 +874,7 @@ test("forked children keep the parent tool set and block recursive spawning", as
 
 test("spawns configured fork sessions from the project cwd", async () => {
   __test.resetState();
+  const agentDir = createAgentSettingsDir({});
   const cwd = createProjectSettings({
     worker: {
       model: "provider/worker",
@@ -856,6 +898,8 @@ test("spawns configured fork sessions from the project cwd", async () => {
     },
   } as unknown as ChildProcess;
   const tools: any[] = [];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
 
   __test.setSpawnProcess(((
     command: string,
@@ -917,6 +961,9 @@ test("spawns configured fork sessions from the project cwd", async () => {
     assert.equal(spawnCalls[0]?.options?.cwd, cwd);
   } finally {
     __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
   }
 });
@@ -1006,7 +1053,7 @@ test("inherits the current model for configured agents without a model", async (
   const agentDir = createAgentSettingsDir({});
   const cwd = createProjectSettings({
     blind: {
-      when_to_use: "Blind review",
+      whenToUse: "Blind review",
       reusable: true,
     },
   });
@@ -1048,7 +1095,7 @@ test("inherits the current model for configured agents without a model", async (
     );
     assert.match(
       listed.content[0].text,
-      /- blind\n  model: inherit\n  thinking_level: inherit\n  reusable: true/,
+      /- blind\n  model: inherit\n  thinkingLevel: inherit\n  reusable: true/,
     );
     assert.equal(
       listed.details.agents.find((agent: any) => agent.name === "blind").model,
@@ -1224,7 +1271,7 @@ test("hides the default footer when configured", async () => {
     JSON.stringify({
       "pi-subagent": {
         agents: {},
-        hide_default_subagent_footer: true,
+        hideDefaultSubagentFooter: true,
       },
     }),
   );
@@ -2049,19 +2096,19 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
           model: "provider/research",
           reusable: true,
           tools: [" read ", "grep", "grep", "mcp__docs__*"],
-          exclude_tools: ["bash", "mcp__private__*"],
+          excludeTools: ["bash", "mcp__private__*"],
         },
         worker: { model: "provider/worker", reusable: false },
         blind: {
           reusable: true,
-          when_to_use: "Blind review",
-          thinking_level: "high",
+          whenToUse: "Blind review",
+          thinkingLevel: "high",
         },
         snapshot: {
           model: "provider/snapshot",
           fork: "session-id",
           reusable: true,
-          exclude_tools: ["write"],
+          excludeTools: ["write"],
         },
       },
     },
@@ -2076,19 +2123,19 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
       "grep",
       "mcp__docs__*",
     ]);
-    assert.deepEqual(settings.agents?.research?.exclude_tools, [
+    assert.deepEqual(settings.agents?.research?.excludeTools, [
       "bash",
       "mcp__private__*",
     ]);
     assert.equal(settings.agents?.worker?.reusable, undefined);
     assert.deepEqual(settings.agents?.blind, {
       reusable: true,
-      when_to_use: "Blind review",
-      thinking_level: "high",
+      whenToUse: "Blind review",
+      thinkingLevel: "high",
     });
     assert.equal(settings.agents?.snapshot?.fork, "session-id");
     assert.equal(settings.agents?.snapshot?.reusable, undefined);
-    assert.deepEqual(settings.agents?.snapshot?.exclude_tools, ["write"]);
+    assert.deepEqual(settings.agents?.snapshot?.excludeTools, ["write"]);
     assert.equal(settings.agents?.snapshot?.tools, undefined);
   } finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -2125,8 +2172,8 @@ test("rejects invalid tool restriction configuration", () => {
       error: /must be exact names, not patterns/,
     },
     {
-      config: { exclude_tools: [" "] },
-      error: /"exclude_tools" entries must be non-empty strings/,
+      config: { excludeTools: [" "] },
+      error: /"excludeTools" entries must be non-empty strings/,
     },
   ];
   try {
@@ -2156,7 +2203,7 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
       model: "provider/research",
       reusable: true,
       tools: ["read", "grep", "web_search"],
-      exclude_tools: ["bash", "edit", "write"],
+      excludeTools: ["bash", "edit", "write"],
     },
     worker: { model: "provider/worker" },
   });
@@ -2207,7 +2254,7 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
       ctx,
     );
     assert.match(listed.content[0].text, /tools: read, grep, web_search/);
-    assert.match(listed.content[0].text, /exclude_tools: bash, edit, write/);
+    assert.match(listed.content[0].text, /excludeTools: bash, edit, write/);
     assert.deepEqual(listed.details.agents[0].tools, [
       "read",
       "grep",

@@ -56,7 +56,7 @@ A built-in `fork` type is also available by default. It starts from the current 
 /subagent spawn:fork Review these changes and report any problems
 ```
 
-Unlike `default`, `fork` remains available alongside custom agent types. Set `allow_fork_subagent` to `false` to hide and disable it.
+Unlike `default`, `fork` remains available alongside custom agent types. Set `allowForkSubagent` to `false` to hide and disable it.
 
 For different models, instructions, or session forks, define one or more custom agent types in Pi's global `~/.pi/agent/settings.json`:
 
@@ -66,11 +66,11 @@ For different models, instructions, or session forks, define one or more custom 
     "agents": {
       "research": {
         "model": "provider/model",
-        "thinking_level": "high",
+        "thinkingLevel": "high",
         "reusable": true,
         "tools": ["read", "grep", "find", "ls"],
-        "when_to_use": "Research, source gathering, and focused investigation",
-        "extra_context": "Stay focused on your work. Do not expand scope."
+        "whenToUse": "Research, source gathering, and focused investigation",
+        "extraContext": "Stay focused on your work. Do not expand scope."
       }
     }
   }
@@ -79,7 +79,7 @@ For different models, instructions, or session forks, define one or more custom 
 
 Replace `provider/model` with a model available in your Pi configuration, then reload Pi. The command returns immediately. When the sub-agent finishes, its result is delivered back into the parent conversation automatically.
 
-`model` is optional: when omitted, the agent uses the active model of the Pi session that spawns it. `thinking_level` inherits the parent's current thinking level when omitted.
+`model` is optional: when omitted, the agent uses the active model of the Pi session that spawns it. `thinkingLevel` inherits the parent's current thinking level when omitted.
 
 You can also ask Pi to delegate work naturally, for example:
 
@@ -139,48 +139,50 @@ The extension reads the `pi-subagent` namespace from Pi's normal settings files:
 
 Trusted project settings are deep-merged over global settings, including individual agent properties. Project settings are ignored when the project is not trusted.
 
+Configuration keys use camelCase. Unknown keys are rejected with an error naming the key.
+
 ### Agent types
 
 Each entry under `agents` defines one agent type:
 
-| Property         | Required | Description                                                                                         |
-| ---------------- | -------- | --------------------------------------------------------------------------------------------------- |
-| `model`          | No       | Exact `provider/model` used by the child; inherits the spawning session's active model when omitted |
-| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted                              |
-| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion                             |
-| `extra_context`  | No       | Additional instructions prepended to every task for this agent type                                 |
-| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context                                 |
-| `reusable`       | No       | Keep successful runs alive as idle for `subagent_continue`; default false                           |
-| `tools`          | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries)                  |
-| `exclude_tools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)                             |
+| Property        | Required | Description                                                                                         |
+| --------------- | -------- | --------------------------------------------------------------------------------------------------- |
+| `model`         | No       | Exact `provider/model` used by the child; inherits the spawning session's active model when omitted |
+| `thinkingLevel` | No       | Child thinking level; inherits the parent's current level when omitted                              |
+| `whenToUse`     | No       | Description shown by `subagent_list_types` and spawn command completion                             |
+| `extraContext`  | No       | Additional instructions prepended to every task for this agent type                                 |
+| `fork`          | No       | Pi session ID or snapshot path used as the child's starting context                                 |
+| `reusable`      | No       | Keep successful runs alive as idle for `subagent_continue`; default false                           |
+| `tools`         | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries)                  |
+| `excludeTools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)                             |
 
 Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi may clamp a level that the selected model does not support.
 
-The built-in `fork` agent type starts the child from the current session's active branch and inherits the session's model and thinking level. It is enabled by default; set `allow_fork_subagent` to `false` to hide and disable it. The current session must be persisted to disk; ephemeral `--no-session` sessions, and sessions not yet persisted, cannot be forked.
+The built-in `fork` agent type starts the child from the current session's active branch and inherits the session's model and thinking level. It is enabled by default; set `allowForkSubagent` to `false` to hide and disable it. The current session must be persisted to disk; ephemeral `--no-session` sessions, and sessions not yet persisted, cannot be forked.
 
 To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a current-session fork starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response and cannot spawn or manage sub-agents or use subagent tools.
 
 A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`.
 
-Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `max_active_subagents` and are stopped when the parent session ends.
+Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents` and are stopped when the parent session ends.
 
-Use `tools` to restrict an agent to an allowlist, or `exclude_tools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `exclude_tools` to block all MCP tools. Restrictions apply to ordinary and reusable agents and to string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
+Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `excludeTools` to block all MCP tools. Restrictions apply to ordinary and reusable agents and to string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
 
 ### Runtime controls
 
-| Setting                        | Default   | Behavior                                                                 |
-| ------------------------------ | --------- | ------------------------------------------------------------------------ |
-| `max_active_subagents`         | Unlimited | Reject new spawns after the configured concurrency limit is reached      |
-| `default_timeout_seconds`      | `180`     | Give each child a default time budget and ask it to wrap up when reached |
-| `allow_nested_subagents`       | `false`   | Allow spawned children to use this extension's own sub-agent tools       |
-| `allow_fork_subagent`          | `true`    | Enable the built-in `fork` current-session sub-agent type                |
-| `hide_default_subagent_footer` | `false`   | Hide the reminder shown below default-agent spawn messages               |
+| Setting                     | Default   | Behavior                                                                 |
+| --------------------------- | --------- | ------------------------------------------------------------------------ |
+| `maxActiveSubagents`        | Unlimited | Reject new spawns after the configured concurrency limit is reached      |
+| `defaultTimeoutSeconds`     | `180`     | Give each child a default time budget and ask it to wrap up when reached |
+| `allowNestedSubagents`      | `false`   | Allow spawned children to use this extension's own sub-agent tools       |
+| `allowForkSubagent`         | `true`    | Enable the built-in `fork` current-session sub-agent type                |
+| `hideDefaultSubagentFooter` | `false`   | Hide the reminder shown below default-agent spawn messages               |
 
-`max_active_subagents` accepts positive integers up to 100. Requests above the limit are rejected rather than queued.
+`maxActiveSubagents` accepts positive integers up to 100. Requests above the limit are rejected rather than queued.
 
-When the built-in `default` type is active, spawn messages show a short reminder about custom configuration. Set `hide_default_subagent_footer` to `true` to hide it. The reminder is shown only in the user-facing spawn display, not in the tool result sent to the model.
+When the built-in `default` type is active, spawn messages show a short reminder about custom configuration. Set `hideDefaultSubagentFooter` to `true` to hide it. The reminder is shown only in the user-facing spawn display, not in the tool result sent to the model.
 
-`default_timeout_seconds` is a finishing budget, not a hard process kill. The extension warns the child as the deadline approaches and asks it to submit its best available result when time expires. Use `subagent_kill` when a child must be stopped immediately. A spawn can override the budget with `timeout_seconds` in the tool or `timeout:<seconds>` in the command.
+`defaultTimeoutSeconds` is a finishing budget, not a hard process kill. The extension warns the child as the deadline approaches and asks it to submit its best available result when time expires. Use `subagent_kill` when a child must be stopped immediately. A spawn can override the budget with `timeout_seconds` in the tool or `timeout:<seconds>` in the command.
 
 Nested sub-agents are disabled by default to prevent unplanned recursive fan-out. Enable them only when you explicitly want children to delegate further work.
 
