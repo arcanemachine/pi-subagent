@@ -144,7 +144,7 @@ const TIMEOUT_WRAP_UP_WARNING_SECONDS = 60;
 let timeoutEscalationDelayMs = 30000;
 
 type SubagentProfile = {
-  model: string;
+  model?: string;
   thinking_level?: ThinkingLevel;
   when_to_use?: string;
   extra_context?: string;
@@ -407,7 +407,6 @@ function getPiSubagentSettings(
 
     const model =
       typeof agentConfig.model === "string" ? agentConfig.model.trim() : "";
-    if (!model) continue;
 
     const rawFork = agentConfig.fork;
     if (typeof rawFork === "boolean") {
@@ -441,7 +440,7 @@ function getPiSubagentSettings(
         : undefined;
 
     normalizedAgents[agentName] = {
-      model,
+      ...(model ? { model } : {}),
       ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
       ...(whenToUse ? { when_to_use: whenToUse } : {}),
       ...(extraContext ? { extra_context: extraContext } : {}),
@@ -496,7 +495,7 @@ function refreshConfiguredAgents(cwd: string, projectTrusted = true): void {
 }
 
 type ResolvedSubagentProfile = {
-  profile: SubagentProfile;
+  profile: SubagentProfile & { model: string };
   defaultSubagent: boolean;
   forkCurrent: boolean;
 };
@@ -542,7 +541,24 @@ function resolveSubagentProfile(
   }
   const profile = configuredAgents[normalizedAgentName];
   if (profile) {
-    return { profile, defaultSubagent: false, forkCurrent: false };
+    if (profile.model) {
+      return {
+        profile: { ...profile, model: profile.model },
+        defaultSubagent: false,
+        forkCurrent: false,
+      };
+    }
+    const model = getCurrentModelReference(ctx);
+    if (!model) {
+      throw new Error(
+        `Sub-agent type \`${normalizedAgentName}\` has no configured model and the current session has no active model. Select a model before spawning.`,
+      );
+    }
+    return {
+      profile: { ...profile, model },
+      defaultSubagent: false,
+      forkCurrent: false,
+    };
   }
 
   if (normalizedAgentName === "default" && !hasAgentConfiguration) {
@@ -2553,7 +2569,8 @@ export default function (pi: ExtensionAPI) {
           value: `spawn:${agentType}`,
           label:
             `spawn:${agentType} <task> — ` +
-            (profile.when_to_use || `Uses ${profile.model}`),
+            (profile.when_to_use ||
+              `Uses ${profile.model ?? "the current model"}`),
         }),
       );
 
@@ -3298,6 +3315,7 @@ export default function (pi: ExtensionAPI) {
 
       const lines = entries.map(({ name, profile }) => {
         const whenToUse = profile.when_to_use || "(not provided)";
+        const model = profile.model || "inherit";
         const thinkingLevel = profile.thinking_level || "inherit";
         const reusable = profile.reusable && !profile.fork ? "true" : "false";
         const toolLines = [
@@ -3308,7 +3326,7 @@ export default function (pi: ExtensionAPI) {
             ? [`\n  exclude_tools: ${profile.exclude_tools.join(", ")}`]
             : []),
         ].join("");
-        return `- ${name}\n  model: ${profile.model}\n  thinking_level: ${thinkingLevel}\n  reusable: ${reusable}${toolLines}\n  when_to_use: ${whenToUse}`;
+        return `- ${name}\n  model: ${model}\n  thinking_level: ${thinkingLevel}\n  reusable: ${reusable}${toolLines}\n  when_to_use: ${whenToUse}`;
       });
 
       return {
@@ -3321,7 +3339,7 @@ export default function (pi: ExtensionAPI) {
         details: {
           agents: entries.map(({ name, profile }) => ({
             name,
-            model: profile.model,
+            model: profile.model ?? "inherit",
             thinkingLevel: profile.thinking_level || "inherit",
             reusable: !!(profile.reusable && !profile.fork),
             ...(profile.tools ? { tools: profile.tools } : {}),

@@ -79,6 +79,8 @@ For different models, instructions, or session forks, define one or more custom 
 
 Replace `provider/model` with a model available in your Pi configuration, then reload Pi. The command returns immediately. When the sub-agent finishes, its result is delivered back into the parent conversation automatically.
 
+`model` is optional: when omitted, the agent uses the active model of the Pi session that spawns it. `thinking_level` inherits the parent's current thinking level when omitted.
+
 You can also ask Pi to delegate work naturally, for example:
 
 > Use the research sub-agent to investigate this API while you continue reviewing the implementation.
@@ -141,16 +143,16 @@ Trusted project settings are deep-merged over global settings, including individ
 
 Each entry under `agents` defines one agent type:
 
-| Property         | Required | Description                                                                        |
-| ---------------- | -------- | ---------------------------------------------------------------------------------- |
-| `model`          | Yes      | Exact `provider/model` used by the child                                           |
-| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted             |
-| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion            |
-| `extra_context`  | No       | Additional instructions prepended to every task for this agent type                |
-| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context                |
-| `reusable`       | No       | Keep successful runs alive as idle for `subagent_continue`; default false          |
-| `tools`          | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries) |
-| `exclude_tools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)            |
+| Property         | Required | Description                                                                                         |
+| ---------------- | -------- | --------------------------------------------------------------------------------------------------- |
+| `model`          | No       | Exact `provider/model` used by the child; inherits the spawning session's active model when omitted |
+| `thinking_level` | No       | Child thinking level; inherits the parent's current level when omitted                              |
+| `when_to_use`    | No       | Description shown by `subagent_list_types` and spawn command completion                             |
+| `extra_context`  | No       | Additional instructions prepended to every task for this agent type                                 |
+| `fork`           | No       | Pi session ID or snapshot path used as the child's starting context                                 |
+| `reusable`       | No       | Keep successful runs alive as idle for `subagent_continue`; default false                           |
+| `tools`          | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries)                  |
+| `exclude_tools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)                             |
 
 Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi may clamp a level that the selected model does not support.
 

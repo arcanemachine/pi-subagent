@@ -1001,10 +1001,106 @@ test("uses the current model for the built-in default sub-agent", async () => {
   }
 });
 
+test("inherits the current model for configured agents without a model", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({
+    blind: {
+      when_to_use: "Blind review",
+      reusable: true,
+    },
+  });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const spawnCalls: Array<{ args: string[] }> = [];
+  const { proc } = createFakeChildProcess();
+  const tools: any[] = [];
+
+  __test.setSpawnProcess(((command: string, args: string[]) => {
+    assert.equal(command, "pi");
+    spawnCalls.push({ args });
+    return proc;
+  }) as never);
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model/current" },
+    };
+    const listTool = tools.find((tool) => tool.name === "subagent_list_types");
+    assert.ok(listTool);
+    const listed = await listTool.execute(
+      "call-list-blind",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(
+      listed.content[0].text,
+      /- blind\n  model: inherit\n  thinking_level: inherit\n  reusable: true/,
+    );
+    assert.equal(
+      listed.details.agents.find((agent: any) => agent.name === "blind").model,
+      "inherit",
+    );
+
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    assert.ok(spawnTool);
+    const result = await spawnTool.execute(
+      "call-blind",
+      { task: "review the changes", agent: "blind" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.deepEqual(spawnCalls[0]?.args, [
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--model",
+      "provider/current/model/current",
+      "--thinking",
+      "medium",
+    ]);
+    assert.equal(result.details.model, "provider/current/model/current");
+    assert.equal(result.details.thinkingLevel, "medium");
+    assert.equal(result.details.reusable, true);
+
+    await assert.rejects(
+      () =>
+        spawnTool.execute(
+          "call-blind-no-model",
+          { task: "review without a model", agent: "blind" },
+          undefined,
+          undefined,
+          { cwd, isProjectTrusted: () => true },
+        ),
+      /no configured model and the current session has no active model/,
+    );
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("keeps the default sub-agent disabled for broken configuration", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({});
-  const cwd = createProjectSettings({ broken: { thinking_level: "high" } });
+  const cwd = createProjectSettings({ broken: true });
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const tools: any[] = [];
@@ -1956,6 +2052,11 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
           exclude_tools: ["bash", "mcp__private__*"],
         },
         worker: { model: "provider/worker", reusable: false },
+        blind: {
+          reusable: true,
+          when_to_use: "Blind review",
+          thinking_level: "high",
+        },
         snapshot: {
           model: "provider/snapshot",
           fork: "session-id",
@@ -1980,6 +2081,11 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
       "mcp__private__*",
     ]);
     assert.equal(settings.agents?.worker?.reusable, undefined);
+    assert.deepEqual(settings.agents?.blind, {
+      reusable: true,
+      when_to_use: "Blind review",
+      thinking_level: "high",
+    });
     assert.equal(settings.agents?.snapshot?.fork, "session-id");
     assert.equal(settings.agents?.snapshot?.reusable, undefined);
     assert.deepEqual(settings.agents?.snapshot?.exclude_tools, ["write"]);
