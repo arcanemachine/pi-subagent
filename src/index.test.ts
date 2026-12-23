@@ -2509,6 +2509,105 @@ test("reusable agents settle idle, report continuation, and accept follow-up tas
   __test.resetState();
 });
 
+test("continuing a reusable agent resets fleet activity for the new turn", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const agent = __test.addMockAgent("T-fleet-reset", {
+    task: "first task",
+    reusable: true,
+  });
+
+  __test.handleSubAgentEvent(agent, {
+    type: "message_end",
+    message: assistantMessage("first result"),
+  });
+  __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_start",
+    toolName: "subagent_complete",
+    toolCallId: "call-1",
+    args: { result: "first result" },
+  });
+  __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_end",
+    toolName: "subagent_complete",
+    toolCallId: "call-1",
+  });
+  __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+  assert.equal(agent.status, "idle");
+  assert.equal(
+    agent.activity.filter((entry) => entry.includes("Completion")).length,
+    2,
+  );
+
+  const continued = __test.continueSubAgent(agent.id, "follow up task");
+  assert.equal(continued.ok, true);
+  assert.equal(agent.activity.length, 0);
+
+  const source = __test.createFleetDataSource();
+  const detail = source.getAgent(agent.id);
+  assert.equal(detail?.task, "follow up task");
+  assert.equal(detail?.activity.length, 0);
+  assert.equal(detail?.completionResult, undefined);
+
+  const component = new SubagentFleetComponent(
+    { terminal: { rows: 24, columns: 90 }, requestRender() {} } as never,
+    {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as never,
+    source,
+    () => {},
+    60_000,
+  );
+
+  try {
+    let lines = component.render(90);
+    assert.equal(
+      lines.filter((line) => line.includes("follow up task")).length,
+      1,
+    );
+    assert.ok(lines.every((line) => !line.includes("first task")));
+    assert.ok(lines.every((line) => !line.includes("Parent guidance")));
+    assert.ok(lines.every((line) => !line.includes("Completion")));
+
+    __test.handleSubAgentEvent(agent, { type: "agent_start" });
+    __test.handleSubAgentEvent(agent, {
+      type: "tool_execution_start",
+      toolName: "subagent_complete",
+      toolCallId: "call-2",
+      args: { result: "second result" },
+    });
+    __test.handleSubAgentEvent(agent, {
+      type: "tool_execution_end",
+      toolName: "subagent_complete",
+      toolCallId: "call-2",
+    });
+    __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+    assert.equal(agent.status, "idle");
+    assert.equal(sent.length, 2);
+
+    lines = component.render(90);
+    assert.equal(
+      lines.filter((line) => line.includes("follow up task")).length,
+      1,
+    );
+    assert.equal(
+      lines.filter((line) => line.includes("Completion requested")).length,
+      1,
+    );
+    assert.equal(
+      lines.filter((line) => line.includes("Completion accepted")).length,
+      1,
+    );
+    assert.ok(lines.some((line) => line.includes("second result")));
+    assert.ok(lines.every((line) => !line.includes("first result")));
+  } finally {
+    component.dispose();
+    __test.resetState();
+  }
+});
+
 test("subagent_continue tool continues only idle reusable agents", async () => {
   __test.resetState();
   const tools: any[] = [];

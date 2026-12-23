@@ -1873,7 +1873,7 @@ function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
   agent.timeoutNotified = false;
   agent.timeoutSeconds = undefined;
   agent.timeoutAt = undefined;
-  recordActivity(agent, `📨 Parent guidance: ${trimmedTask}`);
+  agent.activity.length = 0;
 
   const prompt = JSON.stringify({
     type: "prompt",
