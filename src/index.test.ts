@@ -2099,6 +2099,7 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
           excludeTools: ["bash", "mcp__private__*"],
         },
         worker: { model: "provider/worker", reusable: false },
+        flexible: { model: "provider/flexible" },
         blind: {
           reusable: true,
           whenToUse: "Blind review",
@@ -2127,7 +2128,8 @@ test("parses reusable agents and keeps forked profiles one-shot", () => {
       "bash",
       "mcp__private__*",
     ]);
-    assert.equal(settings.agents?.worker?.reusable, undefined);
+    assert.equal(settings.agents?.worker?.reusable, false);
+    assert.equal(settings.agents?.flexible?.reusable, undefined);
     assert.deepEqual(settings.agents?.blind, {
       reusable: true,
       whenToUse: "Blind review",
@@ -2299,6 +2301,111 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
     assert.equal(spawnCalls[1]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
     assert.ok(!spawnCalls[1]?.args.includes("--tools"));
     assert.ok(!spawnCalls[1]?.args.includes("--exclude-tools"));
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousKeepAlive === undefined)
+      delete process.env.PI_SUBAGENT_KEEP_ALIVE;
+    else process.env.PI_SUBAGENT_KEEP_ALIVE = previousKeepAlive;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("spawn-time reusable opt-in respects configured reusable values", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({
+    flexible: { model: "provider/flexible" },
+    blocked: { model: "provider/blocked", reusable: false },
+    forced: { model: "provider/forced", reusable: true },
+  });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousKeepAlive = process.env.PI_SUBAGENT_KEEP_ALIVE;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SUBAGENT_KEEP_ALIVE;
+
+  const spawnCalls: Array<{ env?: NodeJS.ProcessEnv }> = [];
+  const { proc } = createFakeChildProcess();
+  const tools: any[] = [];
+  __test.setSpawnProcess(((
+    _command: string,
+    _args: string[],
+    options?: { env?: NodeJS.ProcessEnv },
+  ) => {
+    spawnCalls.push({ env: options?.env });
+    return proc;
+  }) as never);
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+    };
+    const listTypesTool = tools.find(
+      (tool) => tool.name === "subagent_list_types",
+    );
+    assert.ok(listTypesTool);
+    const listed = await listTypesTool.execute(
+      "call-list",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(listed.content[0].text, /flexible[\s\S]*reusable: optional/);
+    assert.match(listed.content[0].text, /blocked[\s\S]*reusable: false/);
+    assert.match(listed.content[0].text, /forced[\s\S]*reusable: true/);
+    const listedReusable = Object.fromEntries(
+      listed.details.agents.map((agent: any) => [agent.name, agent.reusable]),
+    );
+    assert.equal(listedReusable.flexible, null);
+    assert.equal(listedReusable.blocked, false);
+    assert.equal(listedReusable.forced, true);
+
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    assert.ok(spawnTool);
+    const cases: Array<{
+      agent: string;
+      reusable?: boolean;
+      expected: boolean;
+    }> = [
+      { agent: "flexible", expected: false },
+      { agent: "flexible", reusable: true, expected: true },
+      { agent: "flexible", reusable: false, expected: false },
+      { agent: "blocked", reusable: true, expected: false },
+      { agent: "forced", reusable: false, expected: true },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const result = await spawnTool.execute(
+        `call-${index}`,
+        {
+          task: `task ${index}`,
+          agent: testCase.agent,
+          ...(testCase.reusable !== undefined
+            ? { reusable: testCase.reusable }
+            : {}),
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(result.details.reusable, testCase.expected);
+      assert.equal(
+        spawnCalls[index]?.env?.PI_SUBAGENT_KEEP_ALIVE,
+        testCase.expected ? "1" : undefined,
+      );
+    }
   } finally {
     __test.resetState();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

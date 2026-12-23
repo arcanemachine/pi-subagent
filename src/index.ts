@@ -457,7 +457,9 @@ function getPiSubagentSettings(
         ? rawFork.trim()
         : undefined;
     const reusable =
-      typeof agentConfig.reusable === "boolean" ? agentConfig.reusable : false;
+      typeof agentConfig.reusable === "boolean"
+        ? agentConfig.reusable
+        : undefined;
     const tools = normalizeToolList(agentConfig.tools, "tools", agentName);
     const excludeTools = normalizeToolList(
       agentConfig.excludeTools,
@@ -480,7 +482,7 @@ function getPiSubagentSettings(
       ...(thinkingLevel ? { thinkingLevel: thinkingLevel } : {}),
       ...(whenToUse ? { whenToUse: whenToUse } : {}),
       ...(extraContext ? { extraContext: extraContext } : {}),
-      ...(fork ? { fork } : reusable ? { reusable: true } : {}),
+      ...(fork ? { fork } : reusable !== undefined ? { reusable } : {}),
       ...(tools ? { tools } : {}),
       ...(excludeTools ? { excludeTools: excludeTools } : {}),
     };
@@ -1371,6 +1373,13 @@ function prepareProfileFork(
     return { fork: profile.fork.trim(), forkCurrent: false };
   }
   return { forkCurrent: false };
+}
+
+function resolveSpawnReusable(
+  profile: SubagentProfile,
+  requested?: boolean,
+): boolean {
+  return profile.reusable ?? requested === true;
 }
 
 function spawnSubAgent(
@@ -2874,6 +2883,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: [
       "Before the first spawn in a project or session, call `subagent_list_types` to establish the available types. Reuse that result unless the configuration or project context may have changed.",
       "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
+      "Set `reusable: true` on `subagent_spawn` only when the selected type lists `reusable: optional` and an immediate direct follow-up is likely; otherwise omit it.",
     ],
     parameters: {
       type: "object",
@@ -2892,12 +2902,22 @@ export default function (pi: ExtensionAPI) {
           type: "number",
           description: "Optional timeout in seconds for this run.",
         },
+        reusable: {
+          type: "boolean",
+          description:
+            "Set true only when the agent type lists `reusable: optional` and a direct follow-up is expected; configured values take precedence.",
+        },
       },
       required: ["task", "agent"],
     } as any,
     async execute(
       toolCallId,
-      params: { task: string; agent: string; timeout_seconds?: number },
+      params: {
+        task: string;
+        agent: string;
+        timeout_seconds?: number;
+        reusable?: boolean;
+      },
       signal,
       onUpdate,
       ctx,
@@ -2914,6 +2934,25 @@ export default function (pi: ExtensionAPI) {
             reason: "max_active_subagents_reached",
             active: getActiveAgentCount(),
             maxActive: maxActiveSubagents,
+          },
+        };
+      }
+
+      if (
+        params.reusable !== undefined &&
+        typeof params.reusable !== "boolean"
+      ) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Invalid reusable. Use a boolean.",
+            },
+          ],
+          isError: true,
+          details: {
+            rejected: true,
+            reason: "invalid_reusable",
           },
         };
       }
@@ -2963,7 +3002,7 @@ export default function (pi: ExtensionAPI) {
         preparedFork.cleanup,
         preparedFork.forkCurrent,
         preparedFork.parentSessionId,
-        profile.reusable === true,
+        resolveSpawnReusable(profile, params.reusable),
         profile.tools,
         profile.excludeTools,
       );
@@ -3393,7 +3432,16 @@ export default function (pi: ExtensionAPI) {
         const whenToUse = profile.whenToUse || "(not provided)";
         const model = profile.model || "inherit";
         const thinkingLevel = profile.thinkingLevel || "inherit";
-        const reusable = profile.reusable && !profile.fork ? "true" : "false";
+        const isFork = Boolean(
+          profile.fork || name === BUILT_IN_FORK_AGENT_NAME,
+        );
+        const reusable = isFork
+          ? "false"
+          : profile.reusable === true
+            ? "true"
+            : profile.reusable === false
+              ? "false"
+              : "optional";
         const toolLines = [
           ...(profile.tools?.length
             ? [`\n  tools: ${profile.tools.join(", ")}`]
@@ -3417,7 +3465,10 @@ export default function (pi: ExtensionAPI) {
             name,
             model: profile.model ?? "inherit",
             thinkingLevel: profile.thinkingLevel || "inherit",
-            reusable: !!(profile.reusable && !profile.fork),
+            reusable:
+              profile.fork || name === BUILT_IN_FORK_AGENT_NAME
+                ? false
+                : (profile.reusable ?? null),
             ...(profile.tools ? { tools: profile.tools } : {}),
             ...(profile.excludeTools
               ? { excludeTools: profile.excludeTools }
