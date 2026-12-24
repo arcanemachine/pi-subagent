@@ -2659,7 +2659,7 @@ test("child-only completion tool submits one result and respects keep-alive", as
     extension({ registerTool: (tool: any) => tools.push(tool) } as any);
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      ["subagent_complete"],
+      ["subagent_complete", "subagent_report"],
     );
 
     let shutdownCalls = 0;
@@ -2692,6 +2692,23 @@ test("child-only completion tool submits one result and respects keep-alive", as
     assert.equal(sustained.terminate, true);
     assert.equal(shutdownCalls, 1);
     assert.equal(sustained.content[0].text, "Result submitted.");
+
+    const report = await tools[1].execute(
+      "call-3",
+      { result: "halfway done" },
+      undefined,
+      undefined,
+      { shutdown: () => shutdownCalls++ },
+    );
+    assert.equal(report.details.reported, true);
+    assert.equal(report.terminate, undefined);
+    assert.equal(shutdownCalls, 1);
+    assert.match(report.content[0].text, /Continue the original task/);
+    await assert.rejects(() =>
+      tools[1].execute("call-4", { result: " " }, undefined, undefined, {
+        shutdown: () => shutdownCalls++,
+      }),
+    );
   } finally {
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
@@ -2702,6 +2719,108 @@ test("child-only completion tool submits one result and respects keep-alive", as
       delete process.env.PI_SUBAGENT_KEEP_ALIVE;
     else process.env.PI_SUBAGENT_KEEP_ALIVE = previousKeepAlive;
   }
+});
+
+test("check-in asks a running agent once and delivers only requested reports", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const writes: string[] = [];
+  const process = {
+    kill() {},
+    stdin: {
+      destroyed: false,
+      write(chunk: string) {
+        writes.push(chunk);
+      },
+      end() {},
+    },
+  } as unknown as ChildProcess;
+  const agent = __test.addMockAgent("T-checkin", { process });
+
+  assert.equal(__test.checkinSubAgent(agent.id).ok, true);
+  assert.equal(agent.pendingCheckin, true);
+  assert.equal(writes.length, 1);
+  const steer = JSON.parse(writes[0] ?? "{}");
+  assert.equal(steer.type, "steer");
+  assert.match(steer.message, /subagent_report/);
+  assert.deepEqual(__test.checkinSubAgent(agent.id), {
+    ok: false,
+    reason: "checkin_pending",
+  });
+
+  __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_start",
+    toolCallId: "report-1",
+    toolName: "subagent_report",
+    args: { result: "halfway done" },
+  });
+  assert.equal(sent.length, 0);
+  __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_end",
+    toolCallId: "report-1",
+    toolName: "subagent_report",
+    isError: false,
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.details?.kind, "checkin");
+  assert.equal(sent[0]?.details?.agentId, agent.id);
+  assert.ok(sent[0]?.content.includes("halfway done"));
+  assert.equal(agent.status, "running");
+  assert.equal(agent.completionResult, undefined);
+  assert.equal(agent.pendingCheckin, false);
+
+  __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_start",
+    toolCallId: "report-2",
+    toolName: "subagent_report",
+    args: { result: "unprompted" },
+  });
+  __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_end",
+    toolCallId: "report-2",
+    toolName: "subagent_report",
+    isError: false,
+  });
+  assert.equal(sent.length, 1);
+  assert.ok(
+    agent.activity.some((entry) => entry.includes("Unprompted report ignored")),
+  );
+
+  const idle = __test.addMockAgent("T-checkin-idle", { status: "idle" });
+  assert.deepEqual(__test.checkinSubAgent(idle.id), {
+    ok: false,
+    reason: "idle",
+  });
+  const done = __test.addMockAgent("T-checkin-done", {
+    status: "completed",
+  });
+  assert.deepEqual(__test.checkinSubAgent(done.id), {
+    ok: false,
+    reason: "already_finished",
+  });
+  const fork = __test.addMockAgent("T-checkin-fork", {
+    checkinSupported: false,
+  });
+  assert.deepEqual(__test.checkinSubAgent(fork.id), {
+    ok: false,
+    reason: "unsupported",
+  });
+  assert.deepEqual(__test.checkinSubAgent("missing"), {
+    ok: false,
+    reason: "not_found",
+  });
+
+  const settling = __test.addMockAgent("T-checkin-settle", {
+    reusable: true,
+  });
+  assert.equal(__test.checkinSubAgent(settling.id).ok, true);
+  __test.handleSubAgentEvent(settling, {
+    type: "message_end",
+    message: assistantMessage("finished"),
+  });
+  __test.handleSubAgentEvent(settling, { type: "agent_settled" });
+  assert.equal(settling.status, "idle");
+  assert.equal(settling.pendingCheckin, false);
 });
 
 test("parses reusable agents and keeps forked profiles one-shot", () => {

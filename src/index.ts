@@ -111,6 +111,10 @@ interface SubAgent {
   completionNotified?: boolean;
   lastStateChangeAt?: number;
   forkSourceCleanup?: () => void;
+  checkinSupported?: boolean;
+  pendingCheckin?: boolean;
+  pendingCheckinResult?: string;
+  pendingCheckinToolCallId?: string;
 }
 
 type CompletionOptions = { triggerTurn?: boolean };
@@ -187,6 +191,8 @@ const MAX_RESPONSE_PREVIEW_CHARS = 4000;
 const MAX_RECENT_FLEET_AGENTS = 20;
 const PROCESS_SHUTDOWN_GRACE_MS = 2000;
 const TIMEOUT_WRAP_UP_WARNING_SECONDS = 60;
+const CHECKIN_PROMPT =
+  "Parent check-in: send a brief progress report now using subagent_report. Do not treat this as a new task or stop your current work; continue the original task after reporting.";
 let timeoutEscalationDelayMs = 30000;
 
 type SubagentProfile = {
@@ -823,7 +829,14 @@ function transitionAgentStatus(
   ) {
     agent.endTime = Date.now();
     agent.currentTool = undefined;
+    clearPendingCheckin(agent);
   }
+}
+
+function clearPendingCheckin(agent: SubAgent): void {
+  agent.pendingCheckin = false;
+  agent.pendingCheckinResult = undefined;
+  agent.pendingCheckinToolCallId = undefined;
 }
 
 function clearSubAgentTimeout(agent: SubAgent): void {
@@ -1102,6 +1115,18 @@ function notifyAgentCompletion(
   removeAgentFromTracking(agent.id);
 }
 
+function notifyAgentCheckin(agent: SubAgent, report: string): void {
+  dispatchCompletionMessage(
+    `🤖📣 Sub-agent ${agent.id} check-in | [${agent.agentType || "unknown"}] ${agent.taskTitle}\n\n${report}`,
+    {
+      kind: "checkin",
+      agentId: agent.id,
+      agentType: agent.agentType,
+      taskTitle: agent.taskTitle,
+    },
+  );
+}
+
 function settleSubAgent(agent: SubAgent, completionAction: string): void {
   if (isAgentFinished(agent) || agent.status === "idle") return;
 
@@ -1233,6 +1258,14 @@ function handleSubAgentEvent(
       agent.pendingCompletionToolCallId =
         typeof event.toolCallId === "string" ? event.toolCallId : undefined;
       recordActivity(agent, "🏁 Completion requested");
+    } else if (toolName === "subagent_report") {
+      const result =
+        event.args && typeof event.args.result === "string"
+          ? event.args.result.trim()
+          : "";
+      agent.pendingCheckinResult = result || undefined;
+      agent.pendingCheckinToolCallId =
+        typeof event.toolCallId === "string" ? event.toolCallId : undefined;
     } else {
       recordActivity(
         agent,
@@ -1268,6 +1301,39 @@ function handleSubAgentEvent(
         agent.pendingCompletionResult = undefined;
         agent.pendingCompletionToolCallId = undefined;
       }
+      return;
+    }
+
+    if (toolName === "subagent_report") {
+      const toolCallId =
+        typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+      const matchesPendingCall =
+        !agent.pendingCheckinToolCallId ||
+        !toolCallId ||
+        agent.pendingCheckinToolCallId === toolCallId;
+      const report = agent.pendingCheckinResult?.trim() ?? "";
+
+      if (matchesPendingCall) {
+        agent.pendingCheckinResult = undefined;
+        agent.pendingCheckinToolCallId = undefined;
+      }
+      if (!matchesPendingCall) return;
+
+      if (event.isError === true || !report) {
+        agent.lastAction = "❌ check-in report rejected";
+        recordActivity(agent, "❌ Check-in report rejected; retry required");
+        return;
+      }
+      if (!agent.pendingCheckin) {
+        agent.lastAction = "📣 unprompted report ignored";
+        recordActivity(agent, "📣 Unprompted report ignored");
+        return;
+      }
+
+      agent.pendingCheckin = false;
+      agent.lastAction = "📣 check-in reported";
+      recordActivity(agent, `📣 Check-in: ${report}`);
+      notifyAgentCheckin(agent, report);
       return;
     }
 
@@ -1503,6 +1569,7 @@ function spawnSubAgent(
     receivedEvent: false,
     reusable: agentReusable,
     forkSourceCleanup: forkCleanup,
+    checkinSupported: !forkCurrent,
   };
 
   proc.on("error", (error) => {
@@ -1926,6 +1993,49 @@ function steerSubAgent(
   updateSubAgentStatus();
 
   return { ok: true };
+}
+
+type CheckinSubAgentResult =
+  | { ok: true; agent: SubAgent }
+  | {
+      ok: false;
+      reason:
+        | "not_found"
+        | "already_finished"
+        | "idle"
+        | "checkin_pending"
+        | "unsupported"
+        | "stdin_unavailable"
+        | "empty_message";
+    };
+
+function checkinSubAgent(id: string): CheckinSubAgentResult {
+  const agent = activeAgents.get(id);
+  if (!agent) {
+    return { ok: false, reason: "not_found" };
+  }
+  if (isAgentFinished(agent)) {
+    return { ok: false, reason: "already_finished" };
+  }
+  if (agent.status === "idle") {
+    return { ok: false, reason: "idle" };
+  }
+  if (agent.checkinSupported === false) {
+    return { ok: false, reason: "unsupported" };
+  }
+  if (agent.pendingCheckin) {
+    return { ok: false, reason: "checkin_pending" };
+  }
+
+  agent.pendingCheckin = true;
+  agent.pendingCheckinResult = undefined;
+  agent.pendingCheckinToolCallId = undefined;
+  const result = steerSubAgent(id, CHECKIN_PROMPT);
+  if (!result.ok) {
+    clearPendingCheckin(agent);
+    return { ok: false, reason: result.reason ?? "stdin_unavailable" };
+  }
+  return { ok: true, agent };
 }
 
 type ContinueSubAgentResult =
@@ -2395,6 +2505,7 @@ function renderSubagentMessage(
 }
 
 type SubagentCompleteDetails = {
+  kind?: "checkin";
   agentId?: string;
   status?: "completed" | "error" | "interrupted" | string;
   taskTitle?: string;
@@ -2615,6 +2726,47 @@ export default function (pi: ExtensionAPI) {
         };
       },
     });
+
+    pi.registerTool({
+      name: "subagent_report",
+      label: "Report Sub-Agent Progress",
+      description:
+        "Send a brief progress report to the parent. Use only when the parent requested a check-in; after reporting, continue the original task.",
+      parameters: {
+        type: "object",
+        properties: {
+          result: {
+            type: "string",
+            description:
+              "Brief progress report: what is done, what remains, and any blockers",
+          },
+        },
+        required: ["result"],
+      } as any,
+      async execute(
+        toolCallId,
+        params: { result: string },
+        signal,
+        onUpdate,
+        ctx,
+      ) {
+        const result =
+          typeof params.result === "string" ? params.result.trim() : "";
+        if (!result) {
+          throw new Error("A non-empty progress report is required.");
+        }
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Report submitted. Continue the original task without waiting for a reply.",
+            },
+          ],
+          details: { reported: true },
+        };
+      },
+    });
   }
 
   if (isTruthyEnv(process.env.PI_SUBAGENT_DISABLE_RECURSION)) {
@@ -2713,6 +2865,17 @@ export default function (pi: ExtensionAPI) {
       const details = (message.details ?? undefined) as
         | SubagentCompleteDetails
         | undefined;
+      if (details?.kind === "checkin") {
+        const agentType = details.agentType || "unknown";
+        const taskTitle = details.taskTitle || "(untitled task)";
+        const collapsed = `🤖📣 Sub-agent ${details.agentId ?? "?"} check-in | [${agentType}] ${taskTitle}`;
+        return renderSubagentMessage(
+          message.content,
+          expanded,
+          collapsed,
+          theme,
+        );
+      }
       const isError = details?.status === "error";
       const isInterrupted = details?.status === "interrupted";
       const statusText = isInterrupted
@@ -3470,6 +3633,72 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Tool: Ask a running sub-agent for one brief progress report
+  pi.registerTool({
+    name: "subagent_checkin",
+    label: "Check In With Sub-Agent",
+    description:
+      "Ask a running sub-agent for one brief progress report. The sub-agent continues working after reporting; use only when you need its own status update, not to poll.",
+    promptGuidelines: [
+      "Use `subagent_checkin` once when you need a running sub-agent's own brief progress report; reports arrive as messages and the sub-agent continues working.",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        agent_id: {
+          type: "string",
+          description: "Running sub-agent ID",
+        },
+      },
+      required: ["agent_id"],
+    } as any,
+    async execute(
+      toolCallId,
+      params: { agent_id: string },
+      signal,
+      onUpdate,
+      ctx,
+    ) {
+      const result = checkinSubAgent(params.agent_id);
+      if (!result.ok) {
+        const message =
+          result.reason === "not_found"
+            ? `Sub-agent ${params.agent_id} not found.`
+            : result.reason === "already_finished"
+              ? `Sub-agent ${params.agent_id} already finished.`
+              : result.reason === "idle"
+                ? `Sub-agent ${params.agent_id} is idle. Use subagent_continue to send a follow-up task.`
+                : result.reason === "checkin_pending"
+                  ? `Sub-agent ${params.agent_id} already has a pending check-in.`
+                  : result.reason === "unsupported"
+                    ? `Sub-agent ${params.agent_id} cannot receive check-ins.`
+                    : `Sub-agent ${params.agent_id} cannot receive a check-in right now.`;
+        return {
+          content: [{ type: "text", text: message }],
+          isError: true,
+          details: {
+            requested: false,
+            reason: result.reason,
+            agentId: params.agent_id,
+          },
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Requested a check-in from sub-agent ${params.agent_id}. Its report will arrive as a message; continue with other work.`,
+          },
+        ],
+        details: {
+          requested: true,
+          agentId: params.agent_id,
+        },
+      };
+    },
+  });
+
   // Tool: Kill a specific sub-agent
   pi.registerTool({
     name: "subagent_kill",
@@ -3756,6 +3985,7 @@ export const __test = {
   handleSubAgentEvent,
   settleSubAgent,
   continueSubAgent,
+  checkinSubAgent,
   getActiveAgentCount,
   recordActivity,
   terminateSubAgentWithoutNotification,

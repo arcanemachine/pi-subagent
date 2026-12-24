@@ -123,12 +123,13 @@ These tools let Pi manage sub-agents from the conversation. You normally do not 
 | `subagent_continue`   | Continue an idle reusable agent with a direct follow-up task |
 | `subagent_list_types` | List configured agent types and their usage guidance         |
 | `subagent_steer`      | Send follow-up guidance to one running agent or all of them  |
+| `subagent_checkin`    | Ask one running agent for a brief progress report            |
 | `subagent_status`     | Inspect structured live status when an update is needed      |
 | `subagent_kill`       | Stop one running sub-agent                                   |
 
 Sub-agents report completion automatically. Pi should never poll for progress or completion by any means, including status checks, sleep commands, or wait loops; `subagent_status` remains available for a one-time inspection rather than repeated waiting.
 
-Reusable agents are advertised on spawn and completion. Use `subagent_continue` only for a direct follow-up to an idle reusable agent's existing task or context; use `subagent_spawn` for new or unrelated work.
+Reusable agents are advertised on spawn and completion. Use `subagent_continue` only for a direct follow-up to an idle reusable agent's existing task or context; use `subagent_spawn` for new or unrelated work. `subagent_checkin` is requester-initiated: the child reports once via its child-only `subagent_report` tool and continues working; reports without a pending check-in are ignored. Check-in is independent of reuse and unavailable to current-session fork agents.
 
 ## Configuration
 
