@@ -461,14 +461,13 @@ function toolNameMatchesPattern(pattern: string, toolName: string): boolean {
   return new RegExp(`^${escaped}$`).test(toolName);
 }
 
-function isSubagentReportAvailable(
+function isToolAvailable(
+  toolName: string,
   tools?: string[],
   excludeTools?: string[],
 ): boolean {
   if (
-    excludeTools?.some((pattern) =>
-      toolNameMatchesPattern(pattern, "subagent_report"),
-    )
+    excludeTools?.some((pattern) => toolNameMatchesPattern(pattern, toolName))
   ) {
     return false;
   }
@@ -476,10 +475,8 @@ function isSubagentReportAvailable(
   const modifiersOnly = tools.every(
     (entry) => entry.startsWith("+") || entry.startsWith("-"),
   );
-  if (modifiersOnly) return !tools.includes("-subagent_report");
-  return tools.some((pattern) =>
-    toolNameMatchesPattern(pattern, "subagent_report"),
-  );
+  if (modifiersOnly) return !tools.includes(`-${toolName}`);
+  return tools.some((pattern) => toolNameMatchesPattern(pattern, toolName));
 }
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -1309,14 +1306,13 @@ function handleSubAgentEvent(
         agent.pendingCompletionToolCallId === toolCallId;
 
       if (matchesPendingCall && event.isError !== true) {
-        if (!agent.completionResult) {
+        if (agent.completionResult && agent.pendingCheckin) {
+          agent.lastAction = "✅ completion already submitted";
+          recordActivity(agent, "🏁 Repeat completion ignored");
+        } else {
           agent.completionResult = agent.pendingCompletionResult;
           agent.lastAction = "✅ completion accepted";
           recordActivity(agent, "🏁 Completion accepted");
-          clearPendingCheckin(agent);
-        } else {
-          agent.lastAction = "✅ completion already submitted";
-          recordActivity(agent, "🏁 Repeat completion ignored");
         }
       } else {
         agent.lastAction = "❌ completion rejected";
@@ -1338,7 +1334,7 @@ function handleSubAgentEvent(
           ? event.result.details.result.trim()
           : "";
 
-      if (!agent.pendingCheckin) {
+      if (!agent.pendingCheckin || agent.completionResult) {
         agent.lastAction = "📣 unprompted report ignored";
         recordActivity(agent, "📣 Unprompted report ignored");
         return;
@@ -1349,7 +1345,7 @@ function handleSubAgentEvent(
         return;
       }
 
-      agent.pendingCheckin = false;
+      clearPendingCheckin(agent);
       agent.lastAction = "📣 check-in reported";
       recordActivity(agent, `📣 Check-in: ${report}`);
       notifyAgentCheckin(agent, report);
@@ -1599,7 +1595,9 @@ function spawnSubAgent(
     reusable: agentReusable,
     forkSourceCleanup: forkCleanup,
     checkinSupported:
-      !forkCurrent && isSubagentReportAvailable(tools, excludeTools),
+      !forkCurrent &&
+      isToolAvailable("subagent_report", tools, excludeTools) &&
+      isToolAvailable("subagent_complete", tools, excludeTools),
   };
 
   proc.on("error", (error) => {
@@ -3701,7 +3699,7 @@ export default function (pi: ExtensionAPI) {
           result.reason === "not_found"
             ? `Sub-agent ${params.agent_id} not found.`
             : result.reason === "already_finished"
-              ? `Sub-agent ${params.agent_id} already finished.`
+              ? `Sub-agent ${params.agent_id} already submitted its final result or finished.`
               : result.reason === "idle"
                 ? `Sub-agent ${params.agent_id} is idle. Use subagent_continue to send a follow-up task.`
                 : result.reason === "checkin_pending"
@@ -4031,7 +4029,7 @@ export const __test = {
   deepMergeRecords,
   getPiSubagentSettings,
   buildSubAgentArgs,
-  isSubagentReportAvailable,
+  isToolAvailable,
   getStatusText,
   updateSubAgentStatus,
 

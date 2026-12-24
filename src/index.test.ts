@@ -2730,25 +2730,42 @@ test("child-only completion tool submits one result and respects keep-alive", as
   }
 });
 
-test("isSubagentReportAvailable respects tool allowlists and exclusions", () => {
-  assert.equal(__test.isSubagentReportAvailable(), true);
-  assert.equal(__test.isSubagentReportAvailable(["read", "grep"]), false);
+test("isToolAvailable respects tool allowlists and exclusions", () => {
+  assert.equal(__test.isToolAvailable("subagent_report"), true);
   assert.equal(
-    __test.isSubagentReportAvailable(["read", "subagent_report"]),
+    __test.isToolAvailable("subagent_report", ["read", "grep"]),
+    false,
+  );
+  assert.equal(
+    __test.isToolAvailable("subagent_report", ["read", "subagent_report"]),
     true,
   );
-  assert.equal(__test.isSubagentReportAvailable(["read", "subagent_*"]), true);
-  assert.equal(__test.isSubagentReportAvailable(["+read", "-grep"]), true);
   assert.equal(
-    __test.isSubagentReportAvailable(["+read", "-subagent_report"]),
+    __test.isToolAvailable("subagent_report", ["read", "subagent_*"]),
+    true,
+  );
+  assert.equal(
+    __test.isToolAvailable("subagent_report", ["+read", "-grep"]),
+    true,
+  );
+  assert.equal(
+    __test.isToolAvailable("subagent_report", ["+read", "-subagent_report"]),
     false,
   );
   assert.equal(
-    __test.isSubagentReportAvailable(["read"], ["subagent_*"]),
+    __test.isToolAvailable("subagent_report", ["read"], ["subagent_*"]),
     false,
   );
   assert.equal(
-    __test.isSubagentReportAvailable(["subagent_report"], ["subagent_report"]),
+    __test.isToolAvailable(
+      "subagent_report",
+      ["subagent_report"],
+      ["subagent_report"],
+    ),
+    false,
+  );
+  assert.equal(
+    __test.isToolAvailable("subagent_complete", ["read", "subagent_report"]),
     false,
   );
 });
@@ -2879,7 +2896,7 @@ test("check-in asks a running agent once and delivers only requested reports", (
     isError: false,
   });
   assert.equal(completing.completionResult, "final result");
-  assert.equal(completing.pendingCheckin, false);
+  assert.equal(completing.pendingCheckin, true);
   assert.deepEqual(__test.checkinSubAgent(completing.id), {
     ok: false,
     reason: "already_finished",
@@ -2898,6 +2915,37 @@ test("check-in asks a running agent once and delivers only requested reports", (
     isError: false,
   });
   assert.equal(completing.completionResult, "final result");
+  __test.handleSubAgentEvent(completing, { type: "agent_settled" });
+  assert.equal(completing.pendingCheckin, false);
+  assert.equal(completing.status, "completed");
+
+  const revised = __test.addMockAgent("T-complete-revise");
+  __test.handleSubAgentEvent(revised, {
+    type: "tool_execution_start",
+    toolCallId: "completion-v1",
+    toolName: "subagent_complete",
+    args: { result: "v1" },
+  });
+  __test.handleSubAgentEvent(revised, {
+    type: "tool_execution_end",
+    toolCallId: "completion-v1",
+    toolName: "subagent_complete",
+    isError: false,
+  });
+  assert.equal(revised.completionResult, "v1");
+  __test.handleSubAgentEvent(revised, {
+    type: "tool_execution_start",
+    toolCallId: "completion-v2",
+    toolName: "subagent_complete",
+    args: { result: "v2" },
+  });
+  __test.handleSubAgentEvent(revised, {
+    type: "tool_execution_end",
+    toolCallId: "completion-v2",
+    toolName: "subagent_complete",
+    isError: false,
+  });
+  assert.equal(revised.completionResult, "v2");
 
   const rpcFailed = __test.addMockAgent("T-checkin-rpc");
   assert.equal(__test.checkinSubAgent(rpcFailed.id).ok, true);
