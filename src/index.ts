@@ -113,6 +113,7 @@ interface SubAgent {
   forkSourceCleanup?: () => void;
   checkinSupported?: boolean;
   pendingCheckin?: boolean;
+  pendingCheckinRequestId?: string;
 }
 
 type CompletionOptions = { triggerTurn?: boolean };
@@ -863,6 +864,7 @@ function transitionAgentStatus(
 
 function clearPendingCheckin(agent: SubAgent): void {
   agent.pendingCheckin = false;
+  agent.pendingCheckinRequestId = undefined;
 }
 
 function clearSubAgentTimeout(agent: SubAgent): void {
@@ -1336,14 +1338,14 @@ function handleSubAgentEvent(
           ? event.result.details.result.trim()
           : "";
 
-      if (event.isError === true || !report) {
-        agent.lastAction = "❌ check-in report rejected";
-        recordActivity(agent, "❌ Check-in report rejected; retry required");
-        return;
-      }
       if (!agent.pendingCheckin) {
         agent.lastAction = "📣 unprompted report ignored";
         recordActivity(agent, "📣 Unprompted report ignored");
+        return;
+      }
+      if (event.isError === true || !report) {
+        agent.lastAction = "❌ check-in report rejected";
+        recordActivity(agent, "❌ Check-in report rejected; retry required");
         return;
       }
 
@@ -1384,6 +1386,16 @@ function handleSubAgentEvent(
       agent,
       `${event.success === true ? "✅" : "❌"} RPC response (${command})${event.success === true ? "" : " failed"}`,
     );
+    if (
+      event.success === false &&
+      command === "steer" &&
+      typeof event.id === "string" &&
+      agent.pendingCheckinRequestId === event.id
+    ) {
+      clearPendingCheckin(agent);
+      agent.lastAction = "❌ check-in request failed";
+      recordActivity(agent, "❌ Check-in request failed");
+    }
   }
 }
 
@@ -1963,17 +1975,20 @@ function killSubAgent(id: string): {
   return { ok: true };
 }
 
+type SteerFailureReason =
+  | "not_found"
+  | "already_finished"
+  | "idle"
+  | "stdin_unavailable"
+  | "empty_message";
+
 function steerSubAgent(
   id: string,
   text: string,
 ): {
   ok: boolean;
-  reason?:
-    | "not_found"
-    | "already_finished"
-    | "idle"
-    | "stdin_unavailable"
-    | "empty_message";
+  reason?: SteerFailureReason;
+  requestId?: string;
 } {
   const trimmed = text.trim();
   if (!trimmed) {
@@ -2010,7 +2025,7 @@ function steerSubAgent(
   agent.lastActivity = Date.now();
   updateSubAgentStatus();
 
-  return { ok: true };
+  return { ok: true, requestId };
 }
 
 type CheckinSubAgentResult =
@@ -2018,13 +2033,9 @@ type CheckinSubAgentResult =
   | {
       ok: false;
       reason:
-        | "not_found"
-        | "already_finished"
-        | "idle"
+        | Exclude<SteerFailureReason, "empty_message">
         | "checkin_pending"
-        | "unsupported"
-        | "stdin_unavailable"
-        | "empty_message";
+        | "unsupported";
     };
 
 function checkinSubAgent(id: string): CheckinSubAgentResult {
@@ -2048,12 +2059,18 @@ function checkinSubAgent(id: string): CheckinSubAgentResult {
     return { ok: false, reason: "checkin_pending" };
   }
 
-  agent.pendingCheckin = true;
   const result = steerSubAgent(id, CHECKIN_PROMPT);
   if (!result.ok) {
-    clearPendingCheckin(agent);
-    return { ok: false, reason: result.reason ?? "stdin_unavailable" };
+    return {
+      ok: false,
+      reason:
+        !result.reason || result.reason === "empty_message"
+          ? "stdin_unavailable"
+          : result.reason,
+    };
   }
+  agent.pendingCheckin = true;
+  agent.pendingCheckinRequestId = result.requestId;
   return { ok: true, agent };
 }
 

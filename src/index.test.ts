@@ -2857,7 +2857,7 @@ test("check-in asks a running agent once and delivers only requested reports", (
     ok: false,
     reason: "stdin_unavailable",
   });
-  assert.equal(unavailable.pendingCheckin, false);
+  assert.equal(unavailable.pendingCheckin, undefined);
 
   const killed = __test.addMockAgent("T-checkin-kill");
   assert.equal(__test.checkinSubAgent(killed.id).ok, true);
@@ -2899,6 +2899,18 @@ test("check-in asks a running agent once and delivers only requested reports", (
   });
   assert.equal(completing.completionResult, "final result");
 
+  const rpcFailed = __test.addMockAgent("T-checkin-rpc");
+  assert.equal(__test.checkinSubAgent(rpcFailed.id).ok, true);
+  assert.ok(rpcFailed.pendingCheckinRequestId);
+  __test.handleSubAgentEvent(rpcFailed, {
+    type: "response",
+    command: "steer",
+    success: false,
+    id: rpcFailed.pendingCheckinRequestId,
+  });
+  assert.equal(rpcFailed.pendingCheckin, false);
+  assert.equal(__test.checkinSubAgent(rpcFailed.id).ok, true);
+
   const settling = __test.addMockAgent("T-checkin-settle", {
     reusable: true,
   });
@@ -2920,10 +2932,12 @@ test("subagent_checkin tool reports request and failures", async () => {
   delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
   try {
     const tools: any[] = [];
+    const renderers = new Map<string, any>();
     extension({
       registerTool: (tool: any) => tools.push(tool),
       registerCommand() {},
-      registerMessageRenderer() {},
+      registerMessageRenderer: (type: string, renderer: any) =>
+        renderers.set(type, renderer),
       on() {},
       sendMessage() {},
       getThinkingLevel: () => "medium",
@@ -2959,6 +2973,29 @@ test("subagent_checkin tool reports request and failures", async () => {
     );
     assert.equal(missing.isError, true);
     assert.equal(missing.details.reason, "not_found");
+
+    const renderer = renderers.get("subagent-complete");
+    assert.ok(renderer);
+    const theme = {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as never;
+    const message = {
+      content: "🤖📣 Sub-agent 7 check-in | [worker] task\n\nprogress report",
+      details: {
+        kind: "checkin",
+        agentId: "7",
+        agentType: "worker",
+        taskTitle: "task",
+      },
+    };
+    const collapsed = renderer(message, { expanded: false }, theme);
+    assert.ok(
+      collapsed.render(120).join("\n").includes("Sub-agent 7 check-in"),
+    );
+    const expanded = renderer(message, { expanded: true }, theme);
+    assert.ok(expanded.render(120).join("\n").includes("progress report"));
   } finally {
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
