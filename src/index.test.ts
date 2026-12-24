@@ -566,6 +566,10 @@ test("forks the active branch of the current session and cleans up its source", 
     assert.match(prompt, /return the complete deliverable for the parent/i);
     assert.ok(!prompt.includes("subagent_complete"));
     assert.equal(result.details.defaultSubagent, false);
+    assert.deepEqual(__test.checkinSubAgent(String(result.details.agentId)), {
+      ok: false,
+      reason: "unsupported",
+    });
 
     proc.emit("exit", 0, null);
     assert.equal(existsSync(forkSource!), false);
@@ -2701,9 +2705,14 @@ test("child-only completion tool submits one result and respects keep-alive", as
       { shutdown: () => shutdownCalls++ },
     );
     assert.equal(report.details.reported, true);
+    assert.equal(report.details.result, "halfway done");
     assert.equal(report.terminate, undefined);
     assert.equal(shutdownCalls, 1);
-    assert.match(report.content[0].text, /Continue the original task/);
+    assert.match(
+      report.content[0].text,
+      /delivered only if the parent requested/,
+    );
+    assert.match(report.content[0].text, /continue the original task/);
     await assert.rejects(() =>
       tools[1].execute("call-4", { result: " " }, undefined, undefined, {
         shutdown: () => shutdownCalls++,
@@ -2719,6 +2728,29 @@ test("child-only completion tool submits one result and respects keep-alive", as
       delete process.env.PI_SUBAGENT_KEEP_ALIVE;
     else process.env.PI_SUBAGENT_KEEP_ALIVE = previousKeepAlive;
   }
+});
+
+test("isSubagentReportAvailable respects tool allowlists and exclusions", () => {
+  assert.equal(__test.isSubagentReportAvailable(), true);
+  assert.equal(__test.isSubagentReportAvailable(["read", "grep"]), false);
+  assert.equal(
+    __test.isSubagentReportAvailable(["read", "subagent_report"]),
+    true,
+  );
+  assert.equal(__test.isSubagentReportAvailable(["read", "subagent_*"]), true);
+  assert.equal(__test.isSubagentReportAvailable(["+read", "-grep"]), true);
+  assert.equal(
+    __test.isSubagentReportAvailable(["+read", "-subagent_report"]),
+    false,
+  );
+  assert.equal(
+    __test.isSubagentReportAvailable(["read"], ["subagent_*"]),
+    false,
+  );
+  assert.equal(
+    __test.isSubagentReportAvailable(["subagent_report"], ["subagent_report"]),
+    false,
+  );
 });
 
 test("check-in asks a running agent once and delivers only requested reports", () => {
@@ -2749,6 +2781,15 @@ test("check-in asks a running agent once and delivers only requested reports", (
   });
 
   __test.handleSubAgentEvent(agent, {
+    type: "tool_execution_end",
+    toolCallId: "report-0",
+    toolName: "subagent_report",
+    isError: true,
+  });
+  assert.equal(agent.pendingCheckin, true);
+  assert.equal(sent.length, 0);
+
+  __test.handleSubAgentEvent(agent, {
     type: "tool_execution_start",
     toolCallId: "report-1",
     toolName: "subagent_report",
@@ -2759,6 +2800,7 @@ test("check-in asks a running agent once and delivers only requested reports", (
     type: "tool_execution_end",
     toolCallId: "report-1",
     toolName: "subagent_report",
+    result: { details: { reported: true, result: "halfway done" } },
     isError: false,
   });
   assert.equal(sent.length, 1);
@@ -2770,15 +2812,10 @@ test("check-in asks a running agent once and delivers only requested reports", (
   assert.equal(agent.pendingCheckin, false);
 
   __test.handleSubAgentEvent(agent, {
-    type: "tool_execution_start",
-    toolCallId: "report-2",
-    toolName: "subagent_report",
-    args: { result: "unprompted" },
-  });
-  __test.handleSubAgentEvent(agent, {
     type: "tool_execution_end",
     toolCallId: "report-2",
     toolName: "subagent_report",
+    result: { details: { reported: true, result: "unprompted" } },
     isError: false,
   });
   assert.equal(sent.length, 1);
@@ -2810,6 +2847,58 @@ test("check-in asks a running agent once and delivers only requested reports", (
     reason: "not_found",
   });
 
+  const unavailable = __test.addMockAgent("T-checkin-stdin", {
+    process: {
+      kill() {},
+      stdin: { destroyed: true, write() {}, end() {} },
+    } as unknown as ChildProcess,
+  });
+  assert.deepEqual(__test.checkinSubAgent(unavailable.id), {
+    ok: false,
+    reason: "stdin_unavailable",
+  });
+  assert.equal(unavailable.pendingCheckin, false);
+
+  const killed = __test.addMockAgent("T-checkin-kill");
+  assert.equal(__test.checkinSubAgent(killed.id).ok, true);
+  __test.terminateSubAgentWithoutNotification(killed, "killed by parent");
+  assert.equal(killed.pendingCheckin, false);
+
+  const completing = __test.addMockAgent("T-checkin-complete");
+  assert.equal(__test.checkinSubAgent(completing.id).ok, true);
+  __test.handleSubAgentEvent(completing, {
+    type: "tool_execution_start",
+    toolCallId: "completion-1",
+    toolName: "subagent_complete",
+    args: { result: "final result" },
+  });
+  __test.handleSubAgentEvent(completing, {
+    type: "tool_execution_end",
+    toolCallId: "completion-1",
+    toolName: "subagent_complete",
+    isError: false,
+  });
+  assert.equal(completing.completionResult, "final result");
+  assert.equal(completing.pendingCheckin, false);
+  assert.deepEqual(__test.checkinSubAgent(completing.id), {
+    ok: false,
+    reason: "already_finished",
+  });
+
+  __test.handleSubAgentEvent(completing, {
+    type: "tool_execution_start",
+    toolCallId: "completion-2",
+    toolName: "subagent_complete",
+    args: { result: "Already submitted." },
+  });
+  __test.handleSubAgentEvent(completing, {
+    type: "tool_execution_end",
+    toolCallId: "completion-2",
+    toolName: "subagent_complete",
+    isError: false,
+  });
+  assert.equal(completing.completionResult, "final result");
+
   const settling = __test.addMockAgent("T-checkin-settle", {
     reusable: true,
   });
@@ -2821,6 +2910,62 @@ test("check-in asks a running agent once and delivers only requested reports", (
   __test.handleSubAgentEvent(settling, { type: "agent_settled" });
   assert.equal(settling.status, "idle");
   assert.equal(settling.pendingCheckin, false);
+});
+
+test("subagent_checkin tool reports request and failures", async () => {
+  __test.resetState();
+  const previousChild = process.env.PI_SUBAGENT_CHILD;
+  const previousDisable = process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  try {
+    const tools: any[] = [];
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    const tool = tools.find((entry) => entry.name === "subagent_checkin");
+    assert.ok(tool);
+    const agent = __test.addMockAgent("T-tool-checkin");
+    const ok = await tool.execute(
+      "call-1",
+      { agent_id: agent.id },
+      undefined,
+      undefined,
+      {},
+    );
+    assert.equal(ok.details.requested, true);
+    assert.match(ok.content[0].text, /Requested a check-in/);
+    const pending = await tool.execute(
+      "call-2",
+      { agent_id: agent.id },
+      undefined,
+      undefined,
+      {},
+    );
+    assert.equal(pending.isError, true);
+    assert.equal(pending.details.reason, "checkin_pending");
+    assert.match(pending.content[0].text, /subagent_steer/);
+    const missing = await tool.execute(
+      "call-3",
+      { agent_id: "missing" },
+      undefined,
+      undefined,
+      {},
+    );
+    assert.equal(missing.isError, true);
+    assert.equal(missing.details.reason, "not_found");
+  } finally {
+    if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+    else process.env.PI_SUBAGENT_CHILD = previousChild;
+    if (previousDisable === undefined)
+      delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+    else process.env.PI_SUBAGENT_DISABLE_RECURSION = previousDisable;
+  }
 });
 
 test("parses reusable agents and keeps forked profiles one-shot", () => {

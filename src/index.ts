@@ -113,8 +113,6 @@ interface SubAgent {
   forkSourceCleanup?: () => void;
   checkinSupported?: boolean;
   pendingCheckin?: boolean;
-  pendingCheckinResult?: string;
-  pendingCheckinToolCallId?: string;
 }
 
 type CompletionOptions = { triggerTurn?: boolean };
@@ -192,7 +190,7 @@ const MAX_RECENT_FLEET_AGENTS = 20;
 const PROCESS_SHUTDOWN_GRACE_MS = 2000;
 const TIMEOUT_WRAP_UP_WARNING_SECONDS = 60;
 const CHECKIN_PROMPT =
-  "Parent check-in: send a brief progress report now using subagent_report. Do not treat this as a new task or stop your current work; continue the original task after reporting.";
+  "Parent check-in: send a brief progress report now using subagent_report. Do not treat this as a new task or stop your current work; continue the original task after reporting. If you have already submitted your final result, do nothing further and do not call subagent_complete again.";
 let timeoutEscalationDelayMs = 30000;
 
 type SubagentProfile = {
@@ -451,6 +449,36 @@ function buildSubAgentArgs(
     args.push("--exclude-tools", excludeTools.join(","));
   }
   return args;
+}
+
+function toolNameMatchesPattern(pattern: string, toolName: string): boolean {
+  if (!pattern.includes("*")) return pattern === toolName;
+  const escaped = pattern
+    .split("*")
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${escaped}$`).test(toolName);
+}
+
+function isSubagentReportAvailable(
+  tools?: string[],
+  excludeTools?: string[],
+): boolean {
+  if (
+    excludeTools?.some((pattern) =>
+      toolNameMatchesPattern(pattern, "subagent_report"),
+    )
+  ) {
+    return false;
+  }
+  if (!tools?.length) return true;
+  const modifiersOnly = tools.every(
+    (entry) => entry.startsWith("+") || entry.startsWith("-"),
+  );
+  if (modifiersOnly) return !tools.includes("-subagent_report");
+  return tools.some((pattern) =>
+    toolNameMatchesPattern(pattern, "subagent_report"),
+  );
 }
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -835,8 +863,6 @@ function transitionAgentStatus(
 
 function clearPendingCheckin(agent: SubAgent): void {
   agent.pendingCheckin = false;
-  agent.pendingCheckinResult = undefined;
-  agent.pendingCheckinToolCallId = undefined;
 }
 
 function clearSubAgentTimeout(agent: SubAgent): void {
@@ -1258,14 +1284,6 @@ function handleSubAgentEvent(
       agent.pendingCompletionToolCallId =
         typeof event.toolCallId === "string" ? event.toolCallId : undefined;
       recordActivity(agent, "🏁 Completion requested");
-    } else if (toolName === "subagent_report") {
-      const result =
-        event.args && typeof event.args.result === "string"
-          ? event.args.result.trim()
-          : "";
-      agent.pendingCheckinResult = result || undefined;
-      agent.pendingCheckinToolCallId =
-        typeof event.toolCallId === "string" ? event.toolCallId : undefined;
     } else {
       recordActivity(
         agent,
@@ -1289,9 +1307,15 @@ function handleSubAgentEvent(
         agent.pendingCompletionToolCallId === toolCallId;
 
       if (matchesPendingCall && event.isError !== true) {
-        agent.completionResult = agent.pendingCompletionResult;
-        agent.lastAction = "✅ completion accepted";
-        recordActivity(agent, "🏁 Completion accepted");
+        if (!agent.completionResult) {
+          agent.completionResult = agent.pendingCompletionResult;
+          agent.lastAction = "✅ completion accepted";
+          recordActivity(agent, "🏁 Completion accepted");
+          clearPendingCheckin(agent);
+        } else {
+          agent.lastAction = "✅ completion already submitted";
+          recordActivity(agent, "🏁 Repeat completion ignored");
+        }
       } else {
         agent.lastAction = "❌ completion rejected";
         recordActivity(agent, "❌ Completion rejected; retry required");
@@ -1305,19 +1329,12 @@ function handleSubAgentEvent(
     }
 
     if (toolName === "subagent_report") {
-      const toolCallId =
-        typeof event.toolCallId === "string" ? event.toolCallId : undefined;
-      const matchesPendingCall =
-        !agent.pendingCheckinToolCallId ||
-        !toolCallId ||
-        agent.pendingCheckinToolCallId === toolCallId;
-      const report = agent.pendingCheckinResult?.trim() ?? "";
-
-      if (matchesPendingCall) {
-        agent.pendingCheckinResult = undefined;
-        agent.pendingCheckinToolCallId = undefined;
-      }
-      if (!matchesPendingCall) return;
+      const report =
+        isRecord(event.result) &&
+        isRecord(event.result.details) &&
+        typeof event.result.details.result === "string"
+          ? event.result.details.result.trim()
+          : "";
 
       if (event.isError === true || !report) {
         agent.lastAction = "❌ check-in report rejected";
@@ -1569,7 +1586,8 @@ function spawnSubAgent(
     receivedEvent: false,
     reusable: agentReusable,
     forkSourceCleanup: forkCleanup,
-    checkinSupported: !forkCurrent,
+    checkinSupported:
+      !forkCurrent && isSubagentReportAvailable(tools, excludeTools),
   };
 
   proc.on("error", (error) => {
@@ -2020,6 +2038,9 @@ function checkinSubAgent(id: string): CheckinSubAgentResult {
   if (agent.status === "idle") {
     return { ok: false, reason: "idle" };
   }
+  if (agent.completionResult) {
+    return { ok: false, reason: "already_finished" };
+  }
   if (agent.checkinSupported === false) {
     return { ok: false, reason: "unsupported" };
   }
@@ -2028,8 +2049,6 @@ function checkinSubAgent(id: string): CheckinSubAgentResult {
   }
 
   agent.pendingCheckin = true;
-  agent.pendingCheckinResult = undefined;
-  agent.pendingCheckinToolCallId = undefined;
   const result = steerSubAgent(id, CHECKIN_PROMPT);
   if (!result.ok) {
     clearPendingCheckin(agent);
@@ -2760,10 +2779,10 @@ export default function (pi: ExtensionAPI) {
           content: [
             {
               type: "text",
-              text: "Report submitted. Continue the original task without waiting for a reply.",
+              text: "Report submitted. Reports are delivered only if the parent requested a check-in; continue the original task without waiting for a reply.",
             },
           ],
-          details: { reported: true },
+          details: { reported: true, result },
         };
       },
     });
@@ -3669,7 +3688,7 @@ export default function (pi: ExtensionAPI) {
               : result.reason === "idle"
                 ? `Sub-agent ${params.agent_id} is idle. Use subagent_continue to send a follow-up task.`
                 : result.reason === "checkin_pending"
-                  ? `Sub-agent ${params.agent_id} already has a pending check-in.`
+                  ? `Sub-agent ${params.agent_id} already has a pending check-in. Use subagent_steer if it ignored the request.`
                   : result.reason === "unsupported"
                     ? `Sub-agent ${params.agent_id} cannot receive check-ins.`
                     : `Sub-agent ${params.agent_id} cannot receive a check-in right now.`;
@@ -3995,6 +4014,7 @@ export const __test = {
   deepMergeRecords,
   getPiSubagentSettings,
   buildSubAgentArgs,
+  isSubagentReportAvailable,
   getStatusText,
   updateSubAgentStatus,
 
