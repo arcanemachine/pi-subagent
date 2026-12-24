@@ -173,7 +173,7 @@ let configuredAgents: Record<string, SubagentProfile> = {};
 let hasAgentConfiguration = false;
 let hideDefaultSubagentFooter = false;
 let maxActiveSubagents: number | undefined = undefined;
-let defaultTimeoutSeconds: number | undefined = 180;
+let defaultTimeoutSeconds: number | undefined = 600;
 let allowNestedSubagents = false;
 let allowForkSubagent = true;
 let reloadWatchdogMs = 60_000;
@@ -573,7 +573,7 @@ function refreshConfiguredAgents(cwd: string, projectTrusted = true): void {
   hasAgentConfiguration = settings.hasAgentConfiguration;
   hideDefaultSubagentFooter = settings.hideDefaultSubagentFooter ?? false;
   maxActiveSubagents = settings.maxActiveSubagents;
-  defaultTimeoutSeconds = settings.defaultTimeoutSeconds ?? 180;
+  defaultTimeoutSeconds = settings.defaultTimeoutSeconds ?? 600;
   allowNestedSubagents = settings.allowNestedSubagents ?? false;
   allowForkSubagent = settings.allowForkSubagent;
 }
@@ -2225,7 +2225,7 @@ function formatSubagentSpawnMessage(agent: SubAgent): string {
     "",
     `Agent ID: ${agent.id}`,
     `Agent type: ${agent.agentType || "(unknown)"}`,
-    `Timeout: ${formatSubagentTimeout(agent.timeoutSeconds)}`,
+    `Soft time budget: ${formatSubagentTimeout(agent.timeoutSeconds)}`,
     "",
     "Task:",
     agent.task,
@@ -2247,7 +2247,7 @@ function formatSubagentContinueMessage(agent: SubAgent): string {
     "",
     `Agent ID: ${agent.id}`,
     `Agent type: ${agent.agentType || "(unknown)"}`,
-    `Timeout: ${formatSubagentTimeout(agent.timeoutSeconds)}`,
+    `Soft time budget: ${formatSubagentTimeout(agent.timeoutSeconds)}`,
     "",
     "Task:",
     agent.task,
@@ -2320,7 +2320,7 @@ function renderExpandedSubagentSpawn(
     new Text(
       theme.fg(
         textColor,
-        `Timeout: ${formatSubagentTimeout(details.timeoutSeconds)}`,
+        `Soft time budget: ${formatSubagentTimeout(details.timeoutSeconds)}`,
       ),
       0,
       0,
@@ -3034,7 +3034,8 @@ export default function (pi: ExtensionAPI) {
         },
         timeout_seconds: {
           type: "number",
-          description: "Optional timeout in seconds for this run.",
+          description:
+            "Soft time budget in seconds: the agent is asked to wrap up, not stopped.",
         },
         reusable: {
           type: "boolean",
@@ -3742,7 +3743,7 @@ export const __test = {
     hasAgentConfiguration = false;
     hideDefaultSubagentFooter = false;
     maxActiveSubagents = undefined;
-    defaultTimeoutSeconds = 180;
+    defaultTimeoutSeconds = 600;
     allowNestedSubagents = false;
     allowForkSubagent = true;
     reloadWatchdogMs = 60_000;

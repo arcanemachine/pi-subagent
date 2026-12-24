@@ -173,7 +173,7 @@ Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block spe
 | Setting                     | Default   | Behavior                                                                 |
 | --------------------------- | --------- | ------------------------------------------------------------------------ |
 | `maxActiveSubagents`        | Unlimited | Reject new spawns after the configured concurrency limit is reached      |
-| `defaultTimeoutSeconds`     | `180`     | Give each child a default time budget and ask it to wrap up when reached |
+| `defaultTimeoutSeconds`     | `600`     | Give each child a default time budget and ask it to wrap up when reached |
 | `allowNestedSubagents`      | `false`   | Allow spawned children to use this extension's own sub-agent tools       |
 | `allowForkSubagent`         | `true`    | Enable the built-in `fork` current-session sub-agent type                |
 | `hideDefaultSubagentFooter` | `false`   | Hide the reminder shown below default-agent spawn messages               |

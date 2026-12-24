@@ -1463,7 +1463,7 @@ test("formats spawn output for agents and users", async () => {
     assert.ok(expandedPlain.includes("🤖🚀 Sub-agent spawned"));
     assert.ok(expandedPlain.includes("Agent ID: 1"));
     assert.ok(expandedPlain.includes("Agent type: worker"));
-    assert.ok(expandedPlain.includes("Timeout: 600s"));
+    assert.ok(expandedPlain.includes("Soft time budget: 600s"));
     assert.ok(expandedPlain.includes("- Read the contract"));
     assert.ok(expandedPlain.includes("- Run the tests"));
     assert.ok(expandedPlain.indexOf("Task:") < expandedPlain.indexOf("- Read"));
