@@ -1730,24 +1730,640 @@ test("process failures do not suggest changing task scope", () => {
   assert.ok(!sent[0]?.content.includes("narrowly scoped"));
 });
 
-test("reload interruptions are reported once without triggering a turn", () => {
+test("preserves active agents and restores status across reload", async () => {
   __test.resetState();
-  const sent = captureCompletions();
-  const agent = __test.addMockAgent("T-reload", { processExited: true });
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  let killCalls = 0;
 
-  __test.interruptSubAgentForReload(agent);
-  __test.notifyAgentCompletion(agent);
+  try {
+    const register = (
+      handlers: Map<string, Array<(event: any, ctx: any) => any>>,
+    ) =>
+      extension({
+        registerTool() {},
+        registerCommand() {},
+        registerMessageRenderer() {},
+        on(event: string, handler: (event: any, ctx: any) => any) {
+          const existing = handlers.get(event) ?? [];
+          existing.push(handler);
+          handlers.set(event, existing);
+        },
+        sendMessage() {},
+        getThinkingLevel: () => "medium",
+      } as any);
 
-  assert.equal(agent.status, "interrupted");
-  assert.equal(agent.interruptionReason, "reload");
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0]?.details?.status, "interrupted");
-  assert.equal(sent[0]?.details?.interruptionReason, "reload");
-  assert.equal(sent[0]?.options?.triggerTurn, false);
-  assert.ok(sent[0]?.content.startsWith("🤖⚠️"));
-  assert.ok(sent[0]?.content.toLowerCase().includes("extension reload"));
-  assert.ok(sent[0]?.content.includes("exit 143"));
-  assert.ok(!sent[0]?.content.includes("narrowly scoped"));
+    register(handlers1);
+    const statuses: Array<string | undefined> = [];
+    const makeCtx = (statusTarget = statuses) => ({
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: {
+        setStatus(_key: string, value?: string) {
+          statusTarget.push(value);
+        },
+      },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    });
+    await handlers1.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      makeCtx(),
+    );
+    const agent = __test.addMockAgent("1", {
+      process: {
+        kill() {
+          killCalls++;
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+      status: "running",
+    });
+    statuses.length = 0;
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    assert.equal(killCalls, 0, "reload must not kill running children");
+    assert.equal(__test.getActiveAgentCount(), 1);
+    assert.equal(agent.processExited, undefined);
+
+    register(handlers2);
+    const newStatuses: Array<string | undefined> = [];
+    await handlers2.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(newStatuses),
+    );
+    assert.equal(killCalls, 0);
+    assert.equal(__test.getActiveAgentCount(), 1);
+    assert.ok(
+      newStatuses.some((value) => value?.includes("active subagents: 1")),
+    );
+    await handlers2.get("resources_discover")?.[0]?.({ reason: "reload" }, {});
+    await wait(10);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("queues completions during reload and flushes them after resources_discover", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const sent1: any[] = [];
+  const sent2: Array<{ message: any; options: any }> = [];
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers1.get(event) ?? [];
+        existing.push(handler);
+        handlers1.set(event, existing);
+      },
+      sendMessage(message: any) {
+        sent1.push(message);
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+    const makeCtx = () => ({
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    });
+    await handlers1.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      makeCtx(),
+    );
+    const agent = __test.addMockAgent("1", {
+      process: {
+        kill() {},
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+      status: "completed",
+      completionResult: "finished in gap",
+      processExited: true,
+      exitCode: 0,
+    });
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+
+    __test.notifyAgentCompletion(agent);
+    assert.equal(sent1.length, 0, "old runtime must not receive gap sends");
+
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers2.get(event) ?? [];
+        existing.push(handler);
+        handlers2.set(event, existing);
+      },
+      sendMessage(message: any, options: any) {
+        sent2.push({ message, options });
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers2.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(),
+    );
+    assert.equal(sent2.length, 0, "startup must finish before flushing");
+
+    await handlers2.get("resources_discover")?.[0]?.({ reason: "reload" }, {});
+    await wait(10);
+    assert.equal(sent2.length, 1);
+    assert.match(sent2[0].message.content, /finished in gap/);
+    assert.deepEqual(sent2[0].options, {
+      triggerTurn: true,
+      deliverAs: "followUp",
+    });
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("quiet fallback flushes queued completions without starting a turn", async () => {
+  __test.resetState();
+  __test.setReloadFlushFallbackMs(10);
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const sent2: Array<{ message: any; options: any }> = [];
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers1.get(event) ?? [];
+        existing.push(handler);
+        handlers1.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    const makeCtx = () => ({
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    });
+    await handlers1.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      makeCtx(),
+    );
+    const agent = __test.addMockAgent("1", {
+      process: {
+        kill() {},
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+      status: "completed",
+      completionResult: "quiet result",
+      processExited: true,
+      exitCode: 0,
+    });
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    __test.notifyAgentCompletion(agent);
+
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers2.get(event) ?? [];
+        existing.push(handler);
+        handlers2.set(event, existing);
+      },
+      sendMessage(message: any, options: any) {
+        sent2.push({ message, options });
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers2.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(),
+    );
+    assert.equal(sent2.length, 0);
+    await wait(35);
+    assert.equal(sent2.length, 1);
+    assert.match(sent2[0].message.content, /quiet result/);
+    assert.equal(sent2[0].options, undefined);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("non-reload shutdown and session starts clear persisted state", async () => {
+  __test.resetState();
+  let killCalls = 0;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const agent = __test.addMockAgent("1", {
+    process: {
+      kill() {
+        killCalls++;
+      },
+      stdin: { destroyed: false, write() {}, end() {} },
+    } as unknown as ChildProcess,
+  });
+  assert.equal(__test.getActiveAgentCount(), 1);
+
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    await handlers.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    assert.equal(killCalls, 0);
+    assert.equal(__test.getActiveAgentCount(), 1);
+
+    await handlers.get("session_start")?.[0]?.({ reason: "new" }, ctx);
+    assert.equal(killCalls, 1);
+    assert.equal(__test.getActiveAgentCount(), 0);
+    assert.equal(agent.status, "interrupted");
+    const fleet = __test.createFleetDataSource();
+    assert.equal(fleet.listAgents().length, 0);
+
+    const second = __test.addMockAgent("2", {
+      process: {
+        kill() {
+          killCalls++;
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+    await handlers.get("session_before_switch")?.[0]?.({ reason: "new" }, {});
+    assert.equal(killCalls, 2);
+    assert.equal(second.status, "interrupted");
+    assert.equal(__test.getActiveAgentCount(), 0);
+    assert.equal(fleet.listAgents().length, 0);
+
+    const third = __test.addMockAgent("3", {
+      process: {
+        kill() {
+          killCalls++;
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+    await handlers.get("session_shutdown")?.[0]?.({ reason: "quit" }, {});
+    assert.equal(killCalls, 3);
+    assert.equal(third.status, "interrupted");
+    assert.equal(fleet.listAgents().length, 0);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("watchdog cleans up orphaned agents after a failed reload", async () => {
+  __test.resetState();
+  __test.setReloadWatchdogMs(150);
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  let killCalls = 0;
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    const agent = __test.addMockAgent("1", {
+      process: {
+        kill() {
+          killCalls++;
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+    await handlers.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    assert.equal(killCalls, 0);
+    await wait(50);
+    await handlers.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    await wait(120);
+    assert.equal(killCalls, 0, "a second reload must reset the watchdog");
+    await wait(60);
+    assert.equal(killCalls, 1);
+    assert.equal(__test.getActiveAgentCount(), 0);
+    assert.equal(agent.status, "interrupted");
+    const agents = __test.createFleetDataSource().listAgents();
+    assert.equal(agents.length, 1);
+    assert.equal(agents[0]?.status, "interrupted");
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("reusable idle agent survives reload and accepts continuation", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const writes: string[] = [];
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+    };
+    await handlers.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    __test.addMockAgent("1", {
+      reusable: true,
+      status: "idle",
+      process: {
+        kill() {},
+        stdin: {
+          destroyed: false,
+          write(chunk: string) {
+            writes.push(chunk);
+          },
+          end() {},
+        },
+      } as unknown as ChildProcess,
+    });
+    await handlers.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    await handlers.get("session_start")?.[0]?.({ reason: "reload" }, ctx);
+    const result = __test.continueSubAgent("1", "follow up");
+    assert.equal(result.ok, true);
+    assert.ok(writes.some((write) => write.includes("follow up")));
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("preserves next agent id across reload", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({ worker: { model: "provider/worker" } });
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools1: any[] = [];
+  const tools2: any[] = [];
+  const createFakeProcess = () =>
+    ({
+      kill() {},
+      on() {
+        return this;
+      },
+      stdin: { destroyed: false, write() {}, end() {} },
+    }) as unknown as ChildProcess;
+  __test.setSpawnProcess((() => createFakeProcess()) as never);
+
+  const register = (
+    tools: any[],
+    handlers: Map<string, Array<(event: any, ctx: any) => any>>,
+  ) =>
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+
+  try {
+    register(tools1, handlers1);
+    const ctx = {
+      cwd,
+      isProjectTrusted: () => true,
+      model: { provider: "provider/current", id: "model-id" },
+      ui: { setStatus() {} },
+    };
+    await handlers1.get("session_start")?.[0]?.({ reason: "startup" }, ctx);
+    const spawn1 = tools1.find((tool) => tool.name === "subagent_spawn");
+    const first = await spawn1.execute(
+      "c1",
+      { task: "first", agent: "worker" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(first.details.agentId, "1");
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+
+    register(tools2, handlers2);
+    await handlers2.get("session_start")?.[0]?.({ reason: "reload" }, ctx);
+    const spawn2 = tools2.find((tool) => tool.name === "subagent_spawn");
+    const second = await spawn2.execute(
+      "c2",
+      { task: "second", agent: "worker" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(second.details.agentId, "2");
+    assert.equal(__test.getActiveAgentCount(), 2);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("back-to-back reload during flush requeues unsent completions", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers3 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const sent2: any[] = [];
+  const sent3: any[] = [];
+
+  const makeCtx = () => ({
+    cwd,
+    isProjectTrusted: () => true,
+    model: { provider: "provider/current", id: "model-id" },
+    ui: { setStatus() {} },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+  });
+  const register = (
+    handlers: Map<string, Array<(event: any, ctx: any) => any>>,
+    sendMessage: (message: any, options: any) => void,
+  ) =>
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage,
+      getThinkingLevel: () => "medium",
+    } as any);
+
+  try {
+    register(handlers1, () => {});
+    await handlers1.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      makeCtx(),
+    );
+    const first = __test.addMockAgent("1", {
+      status: "completed",
+      completionResult: "first result",
+      processExited: true,
+      exitCode: 0,
+      process: {
+        kill() {},
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+    const second = __test.addMockAgent("2", {
+      status: "completed",
+      completionResult: "second result",
+      processExited: true,
+      exitCode: 0,
+      process: {
+        kill() {},
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    __test.notifyAgentCompletion(first);
+    __test.notifyAgentCompletion(second);
+
+    register(handlers2, (message: any) => {
+      sent2.push(message);
+      if (sent2.length === 1) {
+        void handlers2.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+      }
+    });
+    await handlers2.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(),
+    );
+    await handlers2.get("resources_discover")?.[0]?.({ reason: "reload" }, {});
+    await wait(10);
+    assert.equal(sent2.length, 1);
+    assert.match(sent2[0].content, /first result/);
+
+    register(handlers3, (message: any) => {
+      sent3.push(message);
+    });
+    await handlers3.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(),
+    );
+    await handlers3.get("resources_discover")?.[0]?.({ reason: "reload" }, {});
+    await wait(10);
+    assert.equal(sent3.length, 1);
+    assert.match(sent3[0].content, /second result/);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("intentional termination suppresses completion messages", () => {

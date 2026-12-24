@@ -87,7 +87,6 @@ interface SubAgent {
     | "incomplete_result"
     | "assistant_error"
     | "process_error";
-  interruptionReason?: "reload";
   startTime: number;
   endTime?: number;
   exitCode?: number;
@@ -114,10 +113,62 @@ interface SubAgent {
   forkSourceCleanup?: () => void;
 }
 
-const activeAgents = new Map<string, SubAgent>();
-const recentFleetAgents = new Map<string, FleetAgentDetail>();
+type CompletionOptions = { triggerTurn?: boolean };
+type PendingCompletion = {
+  content: string;
+  details?: Record<string, unknown>;
+  options?: CompletionOptions;
+};
+type CompletionSender =
+  | ((
+      content: string,
+      details?: Record<string, unknown>,
+      options?: CompletionOptions,
+    ) => boolean | void)
+  | null;
+
+interface PersistedSubagentState {
+  activeAgents: Map<string, SubAgent>;
+  recentFleetAgents: Map<string, FleetAgentDetail>;
+  nextAgentId: number;
+  reloading: boolean;
+  sendCompletionMessage: CompletionSender;
+  updateSubAgentStatus: (() => void) | null;
+  pendingCompletions: PendingCompletion[];
+  reloadWatchdog?: NodeJS.Timeout;
+  reloadFlushTimer?: NodeJS.Timeout;
+}
+
+const RUNTIME_STATE_SYMBOL = Symbol.for("pi-subagent.runtime-state.v1");
+
+function getPersistedState(): PersistedSubagentState {
+  const holder = globalThis as Record<symbol, unknown>;
+  const existing = holder[RUNTIME_STATE_SYMBOL];
+  if (
+    isRecord(existing) &&
+    existing.activeAgents instanceof Map &&
+    existing.recentFleetAgents instanceof Map &&
+    Array.isArray(existing.pendingCompletions)
+  ) {
+    return existing as unknown as PersistedSubagentState;
+  }
+  const fresh: PersistedSubagentState = {
+    activeAgents: new Map(),
+    recentFleetAgents: new Map(),
+    nextAgentId: 1,
+    reloading: false,
+    sendCompletionMessage: null,
+    updateSubAgentStatus: null,
+    pendingCompletions: [],
+  };
+  holder[RUNTIME_STATE_SYMBOL] = fresh;
+  return fresh;
+}
+
+const persistedState = getPersistedState();
+const activeAgents = persistedState.activeAgents;
+const recentFleetAgents = persistedState.recentFleetAgents;
 let currentCtx: ExtensionContext | null = null;
-let nextAgentId = 1;
 let configuredAgents: Record<string, SubagentProfile> = {};
 let hasAgentConfiguration = false;
 let hideDefaultSubagentFooter = false;
@@ -125,13 +176,8 @@ let maxActiveSubagents: number | undefined = undefined;
 let defaultTimeoutSeconds: number | undefined = 180;
 let allowNestedSubagents = false;
 let allowForkSubagent = true;
-let sendCompletionMessage:
-  | ((
-      content: string,
-      details?: Record<string, unknown>,
-      options?: { triggerTurn?: boolean },
-    ) => void)
-  | null = null;
+let reloadWatchdogMs = 60_000;
+let reloadFlushFallbackMs = 1_000;
 
 const MAX_ACTIVE_SUBAGENTS_CAP = 100;
 const MAX_DEFAULT_TIMEOUT_SECONDS = 86400;
@@ -867,7 +913,7 @@ function scheduleSubAgentTimeout(
           "You are still running past the time budget. Stop now and call subagent_complete immediately with the best result available.",
         );
 
-        sendCompletionMessage?.(
+        dispatchCompletionMessage(
           `⚠️ Sub-agent ${agent.id} is still running after timeout finalize request. Consider checking status and using an aggressive steering message to instruct the agent to finish immediately. If the agent fails to respond, you may want to use subagent_kill to forcefully end it.`,
           {
             agentId: agent.id,
@@ -946,16 +992,6 @@ function removeAgentFromTracking(id: string): void {
   updateSubAgentStatus();
 }
 
-function interruptSubAgentForReload(agent: SubAgent): void {
-  agent.interruptionReason = "reload";
-  transitionAgentStatus(
-    agent,
-    "interrupted",
-    "interrupted by extension reload",
-  );
-  notifyAgentCompletion(agent, { triggerTurn: false });
-}
-
 function terminateSubAgentWithoutNotification(
   agent: SubAgent,
   action: string,
@@ -1024,15 +1060,13 @@ function notifyAgentCompletion(
         (shouldSuggestNarrowerTask(agent)
           ? "\nSuggestion: If retrying, use a simpler or more narrowly scoped task."
           : "")
-      : agent.status === "interrupted" && agent.interruptionReason === "reload"
-        ? "\nreason: Extension reload intentionally terminated the child process (SIGTERM, commonly reported as exit 143). Its work may be incomplete; retry if still needed."
-        : "";
+      : "";
   const reusableNudge =
     isIdle && agent.reusable
       ? `\n\nAgent ${agent.id} is idle and reusable. Continue it with subagent_continue(${agent.id}, task) only for a direct follow-up to this work; spawn a new sub-agent for new tasks.`
       : "";
 
-  sendCompletionMessage?.(
+  dispatchCompletionMessage(
     `${statusEmoji} Sub-agent ${agent.id} ${statusText} in ${durationSec}s` +
       ` | [${agent.agentType || "unknown"}] ${agent.taskTitle}${exitText}` +
       failureBlock +
@@ -1053,7 +1087,6 @@ function notifyAgentCompletion(
       result: resultText,
       partialResult,
       failureReason: agent.failureReason,
-      interruptionReason: agent.interruptionReason,
       finalReportText: resultText || partialResult || "",
     },
     options,
@@ -1400,7 +1433,7 @@ function spawnSubAgent(
   tools?: string[],
   excludeTools?: string[],
 ): SubAgent {
-  const id = String(nextAgentId++);
+  const id = String(persistedState.nextAgentId++);
   const agentReusable = reusable && !fork && !forkCurrent;
 
   const args = buildSubAgentArgs(
@@ -1725,7 +1758,7 @@ function isStaleContextError(
   return cause !== undefined && isStaleContextError(cause, seen);
 }
 
-function updateSubAgentStatus() {
+function syncSubAgentStatus() {
   const ctx = currentCtx;
   if (!ctx) return;
 
@@ -1738,6 +1771,93 @@ function updateSubAgentStatus() {
       return;
     }
     throw error;
+  }
+}
+
+function updateSubAgentStatus() {
+  persistedState.updateSubAgentStatus?.();
+}
+
+function dispatchCompletionMessage(
+  content: string,
+  details?: Record<string, unknown>,
+  options?: CompletionOptions,
+): void {
+  if (persistedState.reloading) {
+    persistedState.pendingCompletions.push({ content, details, options });
+    return;
+  }
+  persistedState.sendCompletionMessage?.(content, details, options);
+}
+
+function clearReloadWatchdog(): void {
+  if (!persistedState.reloadWatchdog) return;
+  clearTimeout(persistedState.reloadWatchdog);
+  persistedState.reloadWatchdog = undefined;
+}
+
+function clearReloadFlushTimer(): void {
+  if (!persistedState.reloadFlushTimer) return;
+  clearTimeout(persistedState.reloadFlushTimer);
+  persistedState.reloadFlushTimer = undefined;
+}
+
+function scheduleReloadWatchdog(): void {
+  clearReloadWatchdog();
+  if (
+    activeAgents.size === 0 &&
+    persistedState.pendingCompletions.length === 0
+  ) {
+    return;
+  }
+  const watchdog = setTimeout(() => {
+    if (persistedState.reloadWatchdog !== watchdog) return;
+    persistedState.reloadWatchdog = undefined;
+    clearReloadFlushTimer();
+    for (const agent of Array.from(activeAgents.values())) {
+      terminateSubAgentWithoutNotification(
+        agent,
+        "orphaned after failed reload",
+      );
+    }
+    activeAgents.clear();
+    persistedState.pendingCompletions.length = 0;
+    persistedState.reloading = false;
+  }, reloadWatchdogMs);
+  watchdog.unref?.();
+  persistedState.reloadWatchdog = watchdog;
+}
+
+function drainPendingCompletions(
+  send: NonNullable<CompletionSender>,
+  quietFallback: boolean,
+): void {
+  const queued = persistedState.pendingCompletions.splice(0);
+  const requeueFrom = (index: number) => {
+    persistedState.pendingCompletions.unshift(...queued.slice(index));
+    scheduleReloadWatchdog();
+  };
+  for (let index = 0; index < queued.length; index++) {
+    if (persistedState.reloading) {
+      requeueFrom(index);
+      break;
+    }
+    const entry = queued[index];
+    const options = quietFallback
+      ? { ...entry.options, triggerTurn: false }
+      : entry.options;
+    try {
+      const result = send(entry.content, entry.details, options);
+      if (result === false && persistedState.reloading) {
+        requeueFrom(index);
+        break;
+      }
+    } catch (error) {
+      console.error(
+        "pi-subagent: failed to deliver queued completion message",
+        error,
+      );
+    }
   }
 }
 
@@ -1869,7 +1989,6 @@ function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
   agent.lastAssistantStopReason = undefined;
   agent.lastAssistantError = undefined;
   agent.failureReason = undefined;
-  agent.interruptionReason = undefined;
   agent.timeoutNotified = false;
   agent.timeoutSeconds = undefined;
   agent.timeoutAt = undefined;
@@ -2522,10 +2641,10 @@ export default function (pi: ExtensionAPI) {
   let fleetOpen = false;
   const fleetDataSource = createFleetDataSource();
 
-  sendCompletionMessage = (
-    content: string,
-    details?: Record<string, unknown>,
-    options?: { triggerTurn?: boolean },
+  const localSendCompletionMessage: NonNullable<CompletionSender> = (
+    content,
+    details,
+    options,
   ) => {
     const agentId = String(details?.agentId ?? "unknown");
     const logStaleDrop = (phase: "context" | "send") => {
@@ -2543,7 +2662,7 @@ export default function (pi: ExtensionAPI) {
         if (isStaleContextError(error)) {
           if (currentCtx === ctx) currentCtx = null;
           logStaleDrop("context");
-          return;
+          return false;
         }
         throw error;
       }
@@ -2564,10 +2683,25 @@ export default function (pi: ExtensionAPI) {
             }
           : undefined,
       );
+      return true;
     } catch (error) {
       if (!isStaleContextError(error)) throw error;
       logStaleDrop("send");
+      return false;
     }
+  };
+
+  if (!persistedState.reloading) {
+    persistedState.sendCompletionMessage = localSendCompletionMessage;
+  }
+
+  const finishReloadAdoption = (quietFallback: boolean) => {
+    clearReloadFlushTimer();
+    if (!persistedState.reloading || !currentCtx) return;
+    persistedState.sendCompletionMessage = localSendCompletionMessage;
+    persistedState.updateSubAgentStatus = syncSubAgentStatus;
+    persistedState.reloading = false;
+    drainPendingCompletions(localSendCompletionMessage, quietFallback);
   };
 
   // Collapsible rendering for sub-agent messages. Collapsed shows a concise
@@ -3480,29 +3614,86 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // Clean up on shutdown. Reloads stay in the same conversation, so surface
-  // that interruption without triggering a new turn. Other shutdown reasons
-  // discard or replace the current session and should not emit completions.
+  // Preserve the fleet across extension reloads while surfacing queued
+  // completion messages only after reload startup has finished.
+  pi.on("resources_discover", async (event) => {
+    if (event.reason !== "reload" || !persistedState.reloading || !currentCtx) {
+      return;
+    }
+    clearReloadFlushTimer();
+    const timer = setTimeout(() => {
+      if (persistedState.reloadFlushTimer !== timer) return;
+      finishReloadAdoption(false);
+    }, 0);
+    timer.unref?.();
+    persistedState.reloadFlushTimer = timer;
+  });
+
+  // Clean up on shutdown. Reloads keep child processes alive for the next
+  // extension instance; other shutdown reasons discard or replace the session.
   pi.on("session_shutdown", async (event) => {
     currentCtx = null;
+    if (event.reason === "reload") {
+      persistedState.reloading = true;
+      persistedState.sendCompletionMessage = null;
+      persistedState.updateSubAgentStatus = null;
+      clearReloadFlushTimer();
+      scheduleReloadWatchdog();
+      return;
+    }
+    clearReloadWatchdog();
+    clearReloadFlushTimer();
+    persistedState.reloading = false;
+    persistedState.sendCompletionMessage = null;
+    persistedState.updateSubAgentStatus = null;
+    persistedState.pendingCompletions.length = 0;
     for (const agent of Array.from(activeAgents.values())) {
-      if (event.reason === "reload") {
-        interruptSubAgentForReload(agent);
-        clearSubAgentShutdown(agent);
-        agent.process.kill();
-      } else {
+      terminateSubAgentWithoutNotification(
+        agent,
+        `interrupted by session ${event.reason}`,
+      );
+    }
+    activeAgents.clear();
+    recentFleetAgents.clear();
+  });
+
+  // Set up status on session start
+  pi.on("session_start", async (event, ctx) => {
+    currentCtx = ctx;
+    persistedState.updateSubAgentStatus = syncSubAgentStatus;
+
+    if (event.reason === "reload" && persistedState.reloading) {
+      clearReloadWatchdog();
+      clearReloadFlushTimer();
+      const timer = setTimeout(() => {
+        if (persistedState.reloadFlushTimer !== timer) return;
+        finishReloadAdoption(true);
+      }, reloadFlushFallbackMs);
+      timer.unref?.();
+      persistedState.reloadFlushTimer = timer;
+      try {
+        refreshConfiguredAgents(ctx.cwd, projectSettingsAreTrusted(ctx));
+      } finally {
+        updateSubAgentStatus();
+      }
+      return;
+    }
+
+    clearReloadWatchdog();
+    clearReloadFlushTimer();
+    if (persistedState.reloading) {
+      for (const agent of Array.from(activeAgents.values())) {
         terminateSubAgentWithoutNotification(
           agent,
           `interrupted by session ${event.reason}`,
         );
       }
+      activeAgents.clear();
+      recentFleetAgents.clear();
+      persistedState.pendingCompletions.length = 0;
     }
-    activeAgents.clear();
-  });
-
-  // Set up status on session start
-  pi.on("session_start", async (_event, ctx) => {
-    currentCtx = ctx;
+    persistedState.reloading = false;
+    persistedState.sendCompletionMessage = localSendCompletionMessage;
     refreshConfiguredAgents(ctx.cwd, projectSettingsAreTrusted(ctx));
     updateSubAgentStatus();
   });
@@ -3511,6 +3702,16 @@ export default function (pi: ExtensionAPI) {
   // Use session_before_switch to clean up in the OLD session before switching
   pi.on("session_before_switch", async (event) => {
     if (event.reason === "new") {
+      clearReloadWatchdog();
+      clearReloadFlushTimer();
+      persistedState.pendingCompletions.length = 0;
+      if (currentCtx) {
+        if (persistedState.reloading) {
+          persistedState.sendCompletionMessage = localSendCompletionMessage;
+          persistedState.updateSubAgentStatus = syncSubAgentStatus;
+        }
+        persistedState.reloading = false;
+      }
       // Kill any remaining processes and clear the list
       for (const agent of Array.from(activeAgents.values())) {
         terminateSubAgentWithoutNotification(agent, "interrupted by /new");
@@ -3524,13 +3725,19 @@ export default function (pi: ExtensionAPI) {
 
 export const __test = {
   resetState() {
+    clearReloadWatchdog();
+    clearReloadFlushTimer();
     for (const [, agent] of activeAgents) {
       clearSubAgentTimeout(agent);
       clearSubAgentShutdown(agent);
     }
     activeAgents.clear();
     recentFleetAgents.clear();
-    nextAgentId = 1;
+    persistedState.nextAgentId = 1;
+    persistedState.reloading = false;
+    persistedState.sendCompletionMessage = null;
+    persistedState.updateSubAgentStatus = syncSubAgentStatus;
+    persistedState.pendingCompletions.length = 0;
     configuredAgents = {};
     hasAgentConfiguration = false;
     hideDefaultSubagentFooter = false;
@@ -3538,7 +3745,8 @@ export const __test = {
     defaultTimeoutSeconds = 180;
     allowNestedSubagents = false;
     allowForkSubagent = true;
-    sendCompletionMessage = null;
+    reloadWatchdogMs = 60_000;
+    reloadFlushFallbackMs = 1_000;
     spawnProcess = spawn;
     currentCtx = null;
   },
@@ -3549,7 +3757,6 @@ export const __test = {
   continueSubAgent,
   getActiveAgentCount,
   recordActivity,
-  interruptSubAgentForReload,
   terminateSubAgentWithoutNotification,
   formatContextTokens,
   normalizeThinkingLevel,
@@ -3572,6 +3779,14 @@ export const __test = {
     timeoutEscalationDelayMs = delayMs;
   },
 
+  setReloadWatchdogMs(ms: number) {
+    reloadWatchdogMs = ms;
+  },
+
+  setReloadFlushFallbackMs(ms: number) {
+    reloadFlushFallbackMs = ms;
+  },
+
   setCompletionSender(
     sender:
       | ((
@@ -3581,7 +3796,7 @@ export const __test = {
         ) => void)
       | null,
   ) {
-    sendCompletionMessage = sender;
+    persistedState.sendCompletionMessage = sender;
   },
 
   addMockAgent(id: string, overrides: Partial<SubAgent> = {}) {
