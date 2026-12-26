@@ -112,6 +112,8 @@ interface SubAgent {
   lastStateChangeAt?: number;
   forkSourceCleanup?: () => void;
   checkinSupported?: boolean;
+  /** Without `subagent_complete`, the deliverable is the final response. */
+  completesByResponse?: boolean;
   pendingCheckin?: boolean;
   pendingCheckinRequestId?: string;
 }
@@ -263,6 +265,7 @@ const CONTINUED_SUBAGENT_INTRO = `Follow-up task for the same sub-agent thread.
 
 Your earlier transcript is context from your previous work. Do not repeat completed work. Complete only the new follow-up assignment below:`;
 const CONTINUED_SUBAGENT_COMPLETION = `Follow earlier user constraints that still apply. When finished or blocked, call \`subagent_complete\` with the complete deliverable for the parent.`;
+const CONTINUED_FORK_SUBAGENT_COMPLETION = `Follow earlier user constraints that still apply. You still cannot spawn or manage sub-agents or use subagent tools. When finished or blocked, return the complete deliverable for the parent as your final response.`;
 const FORK_SESSION_AFFINITY_HEADERS = new Set([
   "x-opencode-session",
   "x-session-affinity",
@@ -766,8 +769,12 @@ function formatForkSubagentPrompt(task: string, extraContext?: string): string {
 function formatContinuedSubagentPrompt(
   task: string,
   extraContext?: string,
+  completesByResponse = false,
 ): string {
-  return `${CONTINUED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${CONTINUED_SUBAGENT_COMPLETION}`;
+  const completion = completesByResponse
+    ? CONTINUED_FORK_SUBAGENT_COMPLETION
+    : CONTINUED_SUBAGENT_COMPLETION;
+  return `${CONTINUED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${completion}`;
 }
 
 function formatTaskWithContext(task: string, extraContext?: string): string {
@@ -1132,6 +1139,7 @@ function notifyAgentCompletion(
   agent.completionNotified = true;
   if (isIdle) {
     clearSubAgentTimeout(agent);
+    cleanupForkSource(agent);
     agent.timeoutAt = undefined;
     updateSubAgentStatus();
     return;
@@ -1525,7 +1533,11 @@ function spawnSubAgent(
   excludeTools?: string[],
 ): SubAgent {
   const id = String(persistedState.nextAgentId++);
-  const agentReusable = reusable && !fork && !forkCurrent;
+  // Configured session-ID/path forks stay one-shot; current-session forks may
+  // stay alive, which keeps their session and cached prompt prefix intact.
+  const agentReusable = reusable && (forkCurrent || !fork);
+  const completesByResponse =
+    forkCurrent && !isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
 
   const args = buildSubAgentArgs(
     model,
@@ -1594,6 +1606,7 @@ function spawnSubAgent(
     receivedEvent: false,
     reusable: agentReusable,
     forkSourceCleanup: forkCleanup,
+    completesByResponse,
     checkinSupported:
       !forkCurrent &&
       isToolAvailable("subagent_report", tools, excludeTools) &&
@@ -1684,13 +1697,11 @@ function spawnSubAgent(
   });
 
   // Send the initial prompt
-  const useCompletionTool =
-    !forkCurrent || isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
   const prompt = JSON.stringify({
     type: "prompt",
-    message: useCompletionTool
-      ? formatSubagentPrompt(task, extraContext)
-      : formatForkSubagentPrompt(task, extraContext),
+    message: completesByResponse
+      ? formatForkSubagentPrompt(task, extraContext)
+      : formatSubagentPrompt(task, extraContext),
   });
   proc.stdin?.write(prompt + "\n");
 
@@ -2140,7 +2151,11 @@ function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
 
   const prompt = JSON.stringify({
     type: "prompt",
-    message: formatContinuedSubagentPrompt(trimmedTask, agent.extraContext),
+    message: formatContinuedSubagentPrompt(
+      trimmedTask,
+      agent.extraContext,
+      agent.completesByResponse,
+    ),
   });
   agent.process.stdin.write(prompt + "\n");
   scheduleSubAgentTimeout(agent);
@@ -3830,10 +3845,7 @@ export default function (pi: ExtensionAPI) {
         const whenToUse = profile.whenToUse || "(not provided)";
         const model = profile.model || "inherit";
         const thinkingLevel = profile.thinkingLevel || "inherit";
-        const isFork = Boolean(
-          profile.fork || name === BUILT_IN_FORK_AGENT_NAME,
-        );
-        const reusable = isFork
+        const reusable = profile.fork
           ? "false"
           : profile.reusable === true
             ? "true"
@@ -3863,10 +3875,7 @@ export default function (pi: ExtensionAPI) {
             name,
             model: profile.model ?? "inherit",
             thinkingLevel: profile.thinkingLevel || "inherit",
-            reusable:
-              profile.fork || name === BUILT_IN_FORK_AGENT_NAME
-                ? false
-                : (profile.reusable ?? null),
+            reusable: profile.fork ? false : (profile.reusable ?? null),
             ...(profile.tools ? { tools: profile.tools } : {}),
             ...(profile.excludeTools
               ? { excludeTools: profile.excludeTools }

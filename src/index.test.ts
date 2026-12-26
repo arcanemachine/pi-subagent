@@ -594,6 +594,137 @@ test("forks the active branch of the current session and cleans up its source", 
   }
 });
 
+test("current-session forks opt into reuse and continue in the same child", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({
+    snapshot: { model: "provider/snapshot", fork: "session-id" },
+  });
+  const envKeys = [
+    "PI_CODING_AGENT_DIR",
+    "PI_SUBAGENT_CHILD",
+    "PI_SUBAGENT_DISABLE_RECURSION",
+    "PI_SUBAGENT_FORK_CHILD",
+    "PI_SUBAGENT_KEEP_ALIVE",
+  ];
+  const previousEnv = envKeys.map((key) => [key, process.env[key]] as const);
+  for (const key of envKeys) delete process.env[key];
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  const spawnCalls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+  const children: ReturnType<typeof createFakeChildProcess>[] = [];
+  const tools: any[] = [];
+  __test.setSpawnProcess(((
+    _command: string,
+    args: string[],
+    options?: { env?: NodeJS.ProcessEnv },
+  ) => {
+    spawnCalls.push({ args, env: options?.env });
+    const child = createFakeChildProcess();
+    children.push(child);
+    return child.proc;
+  }) as never);
+
+  const userEntry = {
+    type: "message",
+    id: "u1",
+    parentId: null,
+    message: { role: "user", content: [{ type: "text", text: "hello" }] },
+  };
+  const ctx = {
+    cwd,
+    isProjectTrusted: () => true,
+    model: { provider: "provider/current", id: "model-id" },
+    sessionManager: {
+      getSessionId: () => "parent-session",
+      getSessionFile: () => join(cwd, "parent.jsonl"),
+      getLeafEntry: () => userEntry,
+      getBranch: () => [userEntry],
+      getHeader: () => ({ type: "session", version: 3, id: "parent-session" }),
+    },
+  };
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "high",
+    } as any);
+    const run = (name: string, params: Record<string, unknown>) =>
+      tools
+        .find((tool) => tool.name === name)
+        .execute("call", params, undefined, undefined, ctx);
+
+    const listed = await run("subagent_list_types", {});
+    const listedReusable = Object.fromEntries(
+      listed.details.agents.map((agent: any) => [agent.name, agent.reusable]),
+    );
+    assert.deepEqual(listedReusable, { snapshot: false, fork: null });
+
+    const oneShot = await run("subagent_spawn", { task: "a", agent: "fork" });
+    assert.equal(oneShot.details.reusable, false);
+    assert.equal(spawnCalls[0]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
+    children[0]!.proc.emit("exit", 0, null);
+
+    const snapshot = await run("subagent_spawn", {
+      task: "b",
+      agent: "snapshot",
+      reusable: true,
+    });
+    assert.equal(snapshot.details.reusable, false);
+    assert.equal(spawnCalls[1]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
+
+    const spawned = await run("subagent_spawn", {
+      task: "first task",
+      agent: "fork",
+      reusable: true,
+    });
+    assert.equal(spawned.details.reusable, true);
+    assert.equal(spawnCalls[2]?.env?.PI_SUBAGENT_KEEP_ALIVE, "1");
+    assert.equal(
+      spawnCalls[2]?.env?.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+      "parent-session",
+    );
+    const args = spawnCalls[2]?.args ?? [];
+    const forkSource = args[args.indexOf("--fork") + 1]!;
+    assert.equal(existsSync(forkSource), true);
+
+    const { proc, writes } = children[2]!;
+    const emit = (event: unknown) =>
+      proc.stdout!.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+    emit({ type: "agent_start" });
+    emit({ type: "message_end", message: assistantMessage("first result") });
+    emit({ type: "agent_settled" });
+
+    const agentId = String(spawned.details.agentId);
+    const source = __test.createFleetDataSource();
+    assert.equal(source.getAgent(agentId)?.status, "idle");
+    assert.equal(existsSync(forkSource), false);
+
+    const continued = await run("subagent_continue", {
+      agent_id: agentId,
+      task: "second task",
+    });
+    assert.equal(continued.details.continued, true);
+    assert.equal(spawnCalls.length, 3);
+    const prompt = JSON.parse(writes[1] ?? "{}").message as string;
+    assert.match(prompt, /second task/);
+    assert.match(prompt, /as your final response/);
+    assert.ok(!prompt.includes("subagent_complete"));
+  } finally {
+    __test.resetState();
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("rejects current-session forks without a persisted session or active model", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({});
