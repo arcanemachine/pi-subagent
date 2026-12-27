@@ -5810,7 +5810,20 @@ test("claude-bridge fork cleans up seeded child state on synchronous throw, asyn
       ]!;
     const errChildPath = claudeBridgeStateFilePath(agentDir, errChildId);
     assert.equal(existsSync(errChildPath), true);
-    asyncErrHarness.procs[0]!.proc.emit("error", new Error("spawn pi ENOENT"));
+    const originalConsoleError = console.error;
+    const loggedErrors: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args);
+    };
+    try {
+      asyncErrHarness.procs[0]!.proc.emit(
+        "error",
+        new Error("spawn pi ENOENT"),
+      );
+    } finally {
+      console.error = originalConsoleError;
+    }
+    assert.equal(loggedErrors.length, 1);
     assert.equal(existsSync(errChildPath), false);
     assert.equal(readFileSync(parentStatePath, "utf8"), parentRaw);
 
