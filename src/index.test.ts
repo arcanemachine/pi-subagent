@@ -68,6 +68,17 @@ function captureCompletions() {
   return sent;
 }
 
+function settleAgentResult(
+  agent: ReturnType<typeof __test.addMockAgent>,
+  result: string,
+) {
+  __test.handleSubAgentEvent(agent, {
+    type: "message_end",
+    message: assistantMessage(result),
+  });
+  __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+}
+
 function createProjectSettings(agents: Record<string, unknown>): string {
   const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-test-"));
   mkdirSync(join(cwd, ".pi"));
@@ -113,6 +124,7 @@ test("deep merges global and trusted project sub-agent settings", () => {
   try {
     assert.deepEqual(__test.getPiSubagentSettings(cwd, true), {
       maxActiveSubagents: 5,
+      maxIdleSubagents: undefined,
       defaultTimeoutSeconds: undefined,
       allowNestedSubagents: false,
       allowForkSubagent: true,
@@ -3550,6 +3562,8 @@ test("reusable agents settle idle, report continuation, and accept follow-up tas
   assert.equal(sent.length, 1);
   assert.ok(sent[0]?.content.includes("first result"));
   assert.ok(sent[0]?.content.includes("idle and reusable"));
+  assert.ok(sent[0]?.content.includes("3 most recent idle agents"));
+  assert.ok(sent[0]?.content.includes("kill it when no follow-up"));
   assert.ok(sent[0]?.content.includes(`subagent_continue(${agent.id}, task)`));
   assert.equal(sent[0]?.details?.reusable, true);
 
@@ -3785,6 +3799,343 @@ test("reusable agents that exited cannot remain idle", () => {
   assert.ok(sent[0]?.content.includes("last words"));
   assert.ok(!sent[0]?.content.includes("idle and reusable"));
   __test.resetState();
+});
+
+test("normalizes maxIdleSubagents allowing zero and capping at 100", () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const dirs: string[] = [];
+  const cases: Array<[unknown, number | undefined]> = [
+    [0, 0],
+    [2.9, 2],
+    [-1, undefined],
+    ["3", undefined],
+    [250, 100],
+  ];
+  try {
+    for (const [value, expected] of cases) {
+      const agentDir = createAgentSettingsDir({
+        "pi-subagent": { maxIdleSubagents: value },
+      });
+      dirs.push(agentDir);
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      assert.equal(
+        __test.getPiSubagentSettings("/tmp/no-project", true).maxIdleSubagents,
+        expected,
+      );
+    }
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("idle limit closes least recently used idle agents, treating continued agents as new", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const killed: string[] = [];
+  const makeAgent = (id: string) => ({
+    agent: __test.addMockAgent(id, {
+      reusable: true,
+      process: {
+        kill() {
+          killed.push(id);
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    }),
+  });
+  __test.setMaxIdleSubagents(2);
+
+  const a = makeAgent("A");
+  const b = makeAgent("B");
+  settleAgentResult(a.agent, "result A");
+  settleAgentResult(b.agent, "result B");
+  assert.equal(__test.continueSubAgent(a.agent.id, "follow up A").ok, true);
+  const c = makeAgent("C");
+  settleAgentResult(c.agent, "result C");
+  assert.equal(a.agent.status, "starting");
+  assert.equal(b.agent.status, "idle");
+  assert.equal(c.agent.status, "idle");
+  assert.deepEqual(killed, []);
+
+  settleAgentResult(a.agent, "result A2");
+
+  assert.equal(a.agent.status, "idle");
+  assert.equal(c.agent.status, "idle");
+  assert.equal(b.agent.status, "completed");
+  assert.equal(b.agent.closeReason, "idle_limit");
+  assert.match(b.agent.lastAction ?? "", /closed \(idle limit\)/);
+  assert.deepEqual(killed, ["B"]);
+  assert.equal(sent.length, 4, "closing must not send an extra completion");
+  const fleet = __test.createFleetDataSource();
+  assert.equal(fleet.getAgent(b.agent.id)?.status, "completed");
+  assert.equal(fleet.getAgent(b.agent.id)?.closeReason, "idle_limit");
+  assert.equal(fleet.getAgent(b.agent.id)?.completionResult, "result B");
+  assert.ok(
+    fleet
+      .getAgent(b.agent.id)
+      ?.activity.some((entry) => /idle limit/i.test(entry)),
+  );
+  __test.resetState();
+});
+
+test("idle limit 0 closes newly finished agents and never closes running or starting agents", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const killed: string[] = [];
+  const makeProc = (id: string) =>
+    ({
+      kill() {
+        killed.push(id);
+      },
+      stdin: { destroyed: false, write() {}, end() {} },
+    }) as unknown as ChildProcess;
+  __test.setMaxIdleSubagents(0);
+
+  const starting = __test.addMockAgent("S", {
+    status: "starting",
+    reusable: true,
+    process: makeProc("S"),
+  });
+  const running = __test.addMockAgent("R", {
+    status: "running",
+    reusable: true,
+    process: makeProc("R"),
+  });
+  const idle = __test.addMockAgent("A", {
+    status: "running",
+    reusable: true,
+    process: makeProc("A"),
+  });
+  settleAgentResult(idle, "done A");
+
+  assert.equal(idle.status, "completed");
+  assert.equal(idle.closeReason, "idle_limit");
+  assert.deepEqual(killed, ["A"]);
+  assert.equal(starting.status, "starting");
+  assert.equal(running.status, "running");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]?.content ?? "", /done A/);
+  assert.ok(!sent[0]?.content.includes("errored"));
+  __test.resetState();
+});
+
+test("subagent_continue reports an agent closed by the idle limit", async () => {
+  __test.resetState();
+  captureCompletions();
+  const tools: any[] = [];
+  extension({
+    registerTool: (tool: any) => tools.push(tool),
+    registerCommand() {},
+    registerMessageRenderer() {},
+    on() {},
+    sendMessage() {},
+    getThinkingLevel: () => "medium",
+  } as any);
+  const continueTool = tools.find((tool) => tool.name === "subagent_continue");
+  assert.ok(continueTool);
+  __test.setMaxIdleSubagents(0);
+  const agent = __test.addMockAgent("A", { reusable: true });
+  settleAgentResult(agent, "closed result");
+  assert.equal(agent.status, "completed");
+
+  const result = await continueTool.execute(
+    "call-continue-closed",
+    { agent_id: agent.id, task: "follow up" },
+    undefined,
+    undefined,
+    undefined,
+  );
+  assert.equal(result.isError, true);
+  assert.equal(result.details.reason, "closed_idle_limit");
+  assert.match(
+    result.content[0].text,
+    /closed because of the idle limit.*[Ss]pawn a new sub-agent/,
+  );
+  assert.deepEqual(__test.continueSubAgent(agent.id, "follow up"), {
+    ok: false,
+    reason: "closed_idle_limit",
+  });
+  __test.resetState();
+});
+
+test("idle limit does not close an agent before its completion is delivered", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": { maxIdleSubagents: 0 },
+  });
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const sent2: Array<{ message: any; options: any }> = [];
+  let killCalls = 0;
+  const makeCtx = () => ({
+    cwd,
+    isProjectTrusted: () => true,
+    model: { provider: "provider/current", id: "model-id" },
+    ui: { setStatus() {} },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+  });
+
+  try {
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers1.get(event) ?? [];
+        existing.push(handler);
+        handlers1.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers1.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      makeCtx(),
+    );
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+    const agent = __test.addMockAgent("A", {
+      reusable: true,
+      process: {
+        kill() {
+          killCalls++;
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+    settleAgentResult(agent, "queued result");
+    assert.equal(agent.status, "idle");
+    assert.equal(killCalls, 0, "undelivered completion must not be closed");
+
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers2.get(event) ?? [];
+        existing.push(handler);
+        handlers2.set(event, existing);
+      },
+      sendMessage(message: any, options: any) {
+        sent2.push({ message, options });
+      },
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers2.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(),
+    );
+    assert.equal(killCalls, 0, "flush must finish before idle closing");
+    await handlers2.get("resources_discover")?.[0]?.({ reason: "reload" }, {});
+    await wait(10);
+
+    assert.equal(sent2.length, 1);
+    assert.match(sent2[0]?.message.content ?? "", /queued result/);
+    assert.equal(killCalls, 1);
+    assert.equal(agent.status, "completed");
+    assert.equal(agent.closeReason, "idle_limit");
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("idle limit counts adopted agents and preserves idle order across reload", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": { maxIdleSubagents: 2 },
+  });
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const handlers1 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const killed: string[] = [];
+  const makeAgent = (id: string) =>
+    __test.addMockAgent(id, {
+      reusable: true,
+      process: {
+        kill() {
+          killed.push(id);
+        },
+        stdin: { destroyed: false, write() {}, end() {} },
+      } as unknown as ChildProcess,
+    });
+  const makeCtx = () => ({
+    cwd,
+    isProjectTrusted: () => true,
+    model: { provider: "provider/current", id: "model-id" },
+    ui: { setStatus() {} },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+  });
+
+  try {
+    captureCompletions();
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers1.get(event) ?? [];
+        existing.push(handler);
+        handlers1.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers1.get("session_start")?.[0]?.(
+      { reason: "startup" },
+      makeCtx(),
+    );
+    const a = makeAgent("A");
+    const b = makeAgent("B");
+    settleAgentResult(a, "result A");
+    settleAgentResult(b, "result B");
+    await handlers1.get("session_shutdown")?.[0]?.({ reason: "reload" }, {});
+
+    __test.setCompletionSender(null);
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const existing = handlers2.get(event) ?? [];
+        existing.push(handler);
+        handlers2.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    await handlers2.get("session_start")?.[0]?.(
+      { reason: "reload" },
+      makeCtx(),
+    );
+    assert.equal(a.status, "idle");
+    assert.equal(b.status, "idle");
+
+    const c = makeAgent("C");
+    settleAgentResult(c, "result C");
+    assert.equal(a.status, "completed");
+    assert.equal(a.closeReason, "idle_limit");
+    assert.equal(b.status, "idle");
+    assert.equal(c.status, "idle");
+    assert.deepEqual(killed, ["A"]);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("timeout only escalates to parent", async () => {

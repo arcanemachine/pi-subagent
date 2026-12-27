@@ -75,6 +75,8 @@ interface SubAgent {
     | "completed"
     | "error"
     | "interrupted";
+  closeReason?: "idle_limit";
+  idleSequence?: number;
   reusable?: boolean;
   activity: string[];
   currentResponsePreview: string;
@@ -120,6 +122,7 @@ interface SubAgent {
   completesByResponse?: boolean;
   pendingCheckin?: boolean;
   pendingCheckinRequestId?: string;
+  completionDelivered?: boolean;
 }
 
 type CompletionOptions = { triggerTurn?: boolean };
@@ -140,6 +143,7 @@ interface PersistedSubagentState {
   activeAgents: Map<string, SubAgent>;
   recentFleetAgents: Map<string, FleetAgentDetail>;
   nextAgentId: number;
+  nextIdleSequence: number;
   reloading: boolean;
   sendCompletionMessage: CompletionSender;
   updateSubAgentStatus: (() => void) | null;
@@ -159,12 +163,17 @@ function getPersistedState(): PersistedSubagentState {
     existing.recentFleetAgents instanceof Map &&
     Array.isArray(existing.pendingCompletions)
   ) {
-    return existing as unknown as PersistedSubagentState;
+    const state = existing as unknown as PersistedSubagentState;
+    if (typeof state.nextIdleSequence !== "number") {
+      state.nextIdleSequence = 1;
+    }
+    return state;
   }
   const fresh: PersistedSubagentState = {
     activeAgents: new Map(),
     recentFleetAgents: new Map(),
     nextAgentId: 1,
+    nextIdleSequence: 1,
     reloading: false,
     sendCompletionMessage: null,
     updateSubAgentStatus: null,
@@ -189,6 +198,8 @@ let reloadWatchdogMs = 60_000;
 let reloadFlushFallbackMs = 1_000;
 
 const MAX_ACTIVE_SUBAGENTS_CAP = 100;
+const MAX_IDLE_SUBAGENTS_CAP = 100;
+const DEFAULT_MAX_IDLE_SUBAGENTS = 3;
 const MAX_DEFAULT_TIMEOUT_SECONDS = 86400;
 const MAX_ACTIVITY_ENTRIES = 50;
 const MAX_ACTIVITY_ENTRY_CHARS = 1000;
@@ -199,6 +210,7 @@ const TIMEOUT_WRAP_UP_WARNING_SECONDS = 60;
 const CHECKIN_PROMPT =
   "Parent check-in: send a brief progress report now using subagent_report. Do not treat this as a new task or stop your current work; continue the original task after reporting. If you have already submitted your final result, do nothing further and do not call subagent_complete again.";
 let timeoutEscalationDelayMs = 30000;
+let maxIdleSubagents = DEFAULT_MAX_IDLE_SUBAGENTS;
 
 type SubagentProfile = {
   model?: string;
@@ -214,6 +226,7 @@ type SubagentProfile = {
 type PiSubagentSettings = {
   agents?: Record<string, SubagentProfile>;
   maxActiveSubagents?: number;
+  maxIdleSubagents?: number;
   defaultTimeoutSeconds?: number;
   allowNestedSubagents?: boolean;
   allowForkSubagent: boolean;
@@ -224,6 +237,7 @@ type PiSubagentSettings = {
 const SUBAGENT_SETTING_KEYS = new Set([
   "agents",
   "maxActiveSubagents",
+  "maxIdleSubagents",
   "defaultTimeoutSeconds",
   "allowNestedSubagents",
   "allowForkSubagent",
@@ -320,6 +334,15 @@ function normalizeMaxActiveSubagents(raw: unknown): number | undefined {
   if (normalized < 1) return undefined;
 
   return Math.min(normalized, MAX_ACTIVE_SUBAGENTS_CAP);
+}
+
+function normalizeMaxIdleSubagents(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+
+  const normalized = Math.trunc(raw);
+  if (normalized < 0) return undefined;
+
+  return Math.min(normalized, MAX_IDLE_SUBAGENTS_CAP);
 }
 
 function normalizeDefaultTimeoutSeconds(raw: unknown): number | undefined {
@@ -581,6 +604,9 @@ function getPiSubagentSettings(
     maxActiveSubagents: normalizeMaxActiveSubagents(
       mergedSubagent.maxActiveSubagents,
     ),
+    maxIdleSubagents: normalizeMaxIdleSubagents(
+      mergedSubagent.maxIdleSubagents,
+    ),
     defaultTimeoutSeconds: normalizeDefaultTimeoutSeconds(
       mergedSubagent.defaultTimeoutSeconds,
     ),
@@ -615,6 +641,7 @@ function refreshConfiguredAgents(cwd: string, projectTrusted = true): void {
   hasAgentConfiguration = settings.hasAgentConfiguration;
   hideDefaultSubagentFooter = settings.hideDefaultSubagentFooter ?? false;
   maxActiveSubagents = settings.maxActiveSubagents;
+  maxIdleSubagents = settings.maxIdleSubagents ?? DEFAULT_MAX_IDLE_SUBAGENTS;
   defaultTimeoutSeconds = settings.defaultTimeoutSeconds ?? 600;
   allowNestedSubagents = settings.allowNestedSubagents ?? false;
   allowForkSubagent = settings.allowForkSubagent;
@@ -1009,6 +1036,16 @@ function transitionAgentStatus(
   agent.lastAction = nextAction;
   agent.lastStateChangeAt = Date.now();
 
+  if (nextStatus === "idle") {
+    agent.idleSequence = persistedState.nextIdleSequence++;
+  } else if (
+    nextStatus === "completed" ||
+    nextStatus === "error" ||
+    nextStatus === "interrupted"
+  ) {
+    agent.idleSequence = undefined;
+  }
+
   if (
     nextStatus === "idle" ||
     nextStatus === "completed" ||
@@ -1202,14 +1239,65 @@ function removeAgentFromTracking(id: string): void {
 function terminateSubAgentWithoutNotification(
   agent: SubAgent,
   action: string,
+  status: "interrupted" | "completed" = "interrupted",
 ): void {
   clearSubAgentTimeout(agent);
   clearSubAgentShutdown(agent);
   cleanupForkSource(agent);
-  transitionAgentStatus(agent, "interrupted", action);
+  if (status === "completed") {
+    agent.closeReason = "idle_limit";
+  }
+  transitionAgentStatus(agent, status, action);
   agent.completionNotified = true;
   agent.process.kill();
   removeAgentFromTracking(agent.id);
+}
+
+function getIdleOrderKey(agent: SubAgent): number {
+  return (
+    agent.idleSequence ??
+    agent.lastStateChangeAt ??
+    agent.endTime ??
+    agent.startTime
+  );
+}
+
+function closeIdleSubAgent(agent: SubAgent): void {
+  recordActivity(agent, "🚪 Closed because of the idle limit");
+  terminateSubAgentWithoutNotification(
+    agent,
+    "closed (idle limit)",
+    "completed",
+  );
+}
+
+function enforceIdleSubagentLimit(justFinishedId?: string): void {
+  const idleAgents = Array.from(activeAgents.values()).filter(
+    (agent) => agent.status === "idle",
+  );
+  if (idleAgents.length <= maxIdleSubagents) return;
+
+  const excess = idleAgents.length - maxIdleSubagents;
+  const closable = idleAgents
+    .filter(
+      (agent) =>
+        agent.completionNotified !== false &&
+        agent.completionDelivered !== false,
+    )
+    .filter((agent) => maxIdleSubagents === 0 || agent.id !== justFinishedId)
+    .sort(
+      (left, right) =>
+        getIdleOrderKey(left) - getIdleOrderKey(right) ||
+        left.id.localeCompare(right.id),
+    );
+
+  let closed = 0;
+  for (const agent of closable) {
+    if (closed >= excess) break;
+    closeIdleSubAgent(agent);
+    closed++;
+  }
+  if (closed > 0) updateSubAgentStatus();
 }
 
 function getFailureMessage(agent: SubAgent): string {
@@ -1270,10 +1358,10 @@ function notifyAgentCompletion(
       : "";
   const reusableNudge =
     isIdle && agent.reusable
-      ? `\n\nAgent ${agent.id} is idle and reusable. Continue it with subagent_continue(${agent.id}, task) only for a direct follow-up to this work; spawn a new sub-agent for new tasks.`
+      ? `\n\nAgent ${agent.id} is idle and reusable. Only the ${maxIdleSubagents} most recent idle agents are kept; kill it when no follow-up is expected. Continue it with subagent_continue(${agent.id}, task) only for a direct follow-up to this work; spawn a new sub-agent for new tasks.`
       : "";
 
-  dispatchCompletionMessage(
+  const delivered = dispatchCompletionMessage(
     `${statusEmoji} Sub-agent ${agent.id} ${statusText} in ${durationSec}s` +
       ` | [${agent.agentType || "unknown"}] ${agent.taskTitle}${exitText}` +
       failureBlock +
@@ -1300,9 +1388,11 @@ function notifyAgentCompletion(
   );
   agent.completionNotified = true;
   if (isIdle) {
+    agent.completionDelivered = delivered;
     clearSubAgentTimeout(agent);
     cleanupForkSource(agent);
     agent.timeoutAt = undefined;
+    enforceIdleSubagentLimit(agent.id);
     updateSubAgentStatus();
     return;
   }
@@ -1977,6 +2067,7 @@ function buildAgentStatusSnapshot(agent: SubAgent) {
   return {
     id: agent.id,
     status: agent.status,
+    closeReason: agent.closeReason,
     thinkingLevel: agent.thinkingLevel,
     task: agent.task,
     taskTitle: agent.taskTitle,
@@ -2089,12 +2180,14 @@ function dispatchCompletionMessage(
   content: string,
   details?: Record<string, unknown>,
   options?: CompletionOptions,
-): void {
+): boolean {
   if (persistedState.reloading) {
     persistedState.pendingCompletions.push({ content, details, options });
-    return;
+    return false;
   }
-  persistedState.sendCompletionMessage?.(content, details, options);
+  const sender = persistedState.sendCompletionMessage;
+  if (!sender) return false;
+  return sender(content, details, options) !== false;
 }
 
 function clearReloadWatchdog(): void {
@@ -2155,9 +2248,20 @@ function drainPendingCompletions(
       : entry.options;
     try {
       const result = send(entry.content, entry.details, options);
-      if (result === false && persistedState.reloading) {
-        requeueFrom(index);
-        break;
+      if (result === false) {
+        if (persistedState.reloading) {
+          requeueFrom(index);
+          break;
+        }
+        continue;
+      }
+      const agentId =
+        typeof entry.details?.agentId === "string"
+          ? entry.details.agentId
+          : undefined;
+      const agent = agentId ? activeAgents.get(agentId) : undefined;
+      if (agent?.status === "idle") {
+        agent.completionDelivered = true;
       }
     } catch (error) {
       console.error(
@@ -2292,6 +2396,7 @@ type ContinueSubAgentResult =
         | "not_found"
         | "not_reusable"
         | "not_idle"
+        | "closed_idle_limit"
         | "stdin_unavailable"
         | "empty_task";
     };
@@ -2304,6 +2409,9 @@ function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
 
   const agent = activeAgents.get(id);
   if (!agent) {
+    if (recentFleetAgents.get(id)?.closeReason === "idle_limit") {
+      return { ok: false, reason: "closed_idle_limit" };
+    }
     return { ok: false, reason: "not_found" };
   }
 
@@ -2437,6 +2545,7 @@ function toFleetAgentSummary(agent: SubAgent): FleetAgentSummary {
     agentType: agent.agentType,
     model: agent.model,
     status: agent.status,
+    closeReason: agent.closeReason,
     taskTitle: agent.taskTitle,
     startTime: agent.startTime,
     endTime: agent.endTime,
@@ -3104,6 +3213,9 @@ export default function (pi: ExtensionAPI) {
     persistedState.updateSubAgentStatus = syncSubAgentStatus;
     persistedState.reloading = false;
     drainPendingCompletions(localSendCompletionMessage, quietFallback);
+    if (!persistedState.reloading) {
+      enforceIdleSubagentLimit();
+    }
   };
 
   // Collapsible rendering for sub-agent messages. Collapsed shows a concise
@@ -3629,11 +3741,13 @@ export default function (pi: ExtensionAPI) {
             ? "Task cannot be empty."
             : result.reason === "not_found"
               ? `Sub-agent ${params.agent_id} not found.`
-              : result.reason === "not_reusable"
-                ? `Sub-agent ${params.agent_id} is not reusable. Spawn a new sub-agent for new tasks.`
-                : result.reason === "not_idle"
-                  ? `Sub-agent ${params.agent_id} is not idle. Wait for it to finish or use subagent_steer while it is running.`
-                  : `Sub-agent ${params.agent_id} cannot receive a follow-up task right now.`;
+              : result.reason === "closed_idle_limit"
+                ? `Sub-agent ${params.agent_id} was closed because of the idle limit. Spawn a new sub-agent for new tasks.`
+                : result.reason === "not_reusable"
+                  ? `Sub-agent ${params.agent_id} is not reusable. Spawn a new sub-agent for new tasks.`
+                  : result.reason === "not_idle"
+                    ? `Sub-agent ${params.agent_id} is not idle. Wait for it to finish or use subagent_steer while it is running.`
+                    : `Sub-agent ${params.agent_id} cannot receive a follow-up task right now.`;
         return {
           content: [{ type: "text", text: message }],
           isError: true,
@@ -4149,6 +4263,7 @@ export default function (pi: ExtensionAPI) {
       persistedState.reloadFlushTimer = timer;
       try {
         refreshConfiguredAgents(ctx.cwd, projectSettingsAreTrusted(ctx));
+        enforceIdleSubagentLimit();
       } finally {
         updateSubAgentStatus();
       }
@@ -4210,6 +4325,7 @@ export const __test = {
     activeAgents.clear();
     recentFleetAgents.clear();
     persistedState.nextAgentId = 1;
+    persistedState.nextIdleSequence = 1;
     persistedState.reloading = false;
     persistedState.sendCompletionMessage = null;
     persistedState.updateSubAgentStatus = syncSubAgentStatus;
@@ -4218,6 +4334,7 @@ export const __test = {
     hasAgentConfiguration = false;
     hideDefaultSubagentFooter = false;
     maxActiveSubagents = undefined;
+    maxIdleSubagents = DEFAULT_MAX_IDLE_SUBAGENTS;
     defaultTimeoutSeconds = 600;
     allowNestedSubagents = false;
     allowForkSubagent = true;
@@ -4251,6 +4368,10 @@ export const __test = {
 
   setMaxActiveSubagents(max: number | undefined) {
     maxActiveSubagents = max;
+  },
+
+  setMaxIdleSubagents(max: number | undefined) {
+    maxIdleSubagents = max ?? DEFAULT_MAX_IDLE_SUBAGENTS;
   },
 
   setTimeoutEscalationDelayMs(delayMs: number) {
@@ -4303,6 +4424,9 @@ export const __test = {
       ...overrides,
     };
 
+    if (agent.status === "idle" && agent.idleSequence === undefined) {
+      agent.idleSequence = persistedState.nextIdleSequence++;
+    }
     activeAgents.set(id, agent);
     return agent;
   },

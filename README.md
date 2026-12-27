@@ -111,7 +111,7 @@ The fleet presents each sub-agent as a small, selectable Pi session. It shows th
 | `r` / `R`               | Remove the selected result / all finished     |
 | `Escape`                | Cancel the current action or close the fleet  |
 
-Stopping and removal require confirmation. Starting and running agents can be steered or stopped; idle reusable agents can be continued with `s` or stopped; completed, errored, and stopped agents can be removed. The fleet retains the 20 most recent finished sessions without keeping their child processes alive, while idle reusable agents stay live until stopped or the session ends.
+Stopping and removal require confirmation. Starting and running agents can be steered or stopped; idle reusable agents can be continued with `s` or stopped; completed, errored, and stopped agents can be removed. The fleet retains the 20 most recent finished sessions without keeping their child processes alive, while idle reusable agents stay live up to the idle limit (least recently used closed first), with closed agents remaining in finished history.
 
 ## Agent tools
 
@@ -167,21 +167,22 @@ Forks are one-shot by default. `subagent_spawn` may pass `reusable: true` to kee
 
 A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`, including at spawn time.
 
-Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent, or to `false` to forbid reuse. When omitted, runs are not reusable by default, but `subagent_spawn` may pass `reusable: true` to keep that run alive; configured values take precedence. `subagent_list_types` shows this as `reusable: optional`. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents` and are stopped when the parent session ends.
+Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent, or to `false` to forbid reuse. When omitted, runs are not reusable by default, but `subagent_spawn` may pass `reusable: true` to keep that run alive; configured values take precedence. `subagent_list_types` shows this as `reusable: optional`. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents`; at most `maxIdleSubagents` (default `3`) are kept, closing the least recently used ones when exceeded (`0` closes each agent once it becomes idle). Closed agents remain in finished fleet history with their result, and `subagent_continue` tells you to spawn a new agent. Idle agents are stopped when the parent session ends.
 
 Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `excludeTools` to block all MCP tools. Restrictions apply to ordinary and reusable agents and to string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
 
 ### Runtime controls
 
-| Setting                     | Default   | Behavior                                                                 |
-| --------------------------- | --------- | ------------------------------------------------------------------------ |
-| `maxActiveSubagents`        | Unlimited | Reject new spawns after the configured concurrency limit is reached      |
-| `defaultTimeoutSeconds`     | `600`     | Give each child a default time budget and ask it to wrap up when reached |
-| `allowNestedSubagents`      | `false`   | Allow spawned children to use this extension's own sub-agent tools       |
-| `allowForkSubagent`         | `true`    | Enable the built-in `fork` current-session sub-agent type                |
-| `hideDefaultSubagentFooter` | `false`   | Hide the reminder shown below default-agent spawn messages               |
+| Setting                     | Default   | Behavior                                                                                      |
+| --------------------------- | --------- | --------------------------------------------------------------------------------------------- |
+| `maxActiveSubagents`        | Unlimited | Reject new spawns after the configured concurrency limit is reached                           |
+| `maxIdleSubagents`          | `3`       | Keep at most this many idle reusable agents; close least recently used first (`0` keeps none) |
+| `defaultTimeoutSeconds`     | `600`     | Give each child a default time budget and ask it to wrap up when reached                      |
+| `allowNestedSubagents`      | `false`   | Allow spawned children to use this extension's own sub-agent tools                            |
+| `allowForkSubagent`         | `true`    | Enable the built-in `fork` current-session sub-agent type                                     |
+| `hideDefaultSubagentFooter` | `false`   | Hide the reminder shown below default-agent spawn messages                                    |
 
-`maxActiveSubagents` accepts positive integers up to 100. Requests above the limit are rejected rather than queued.
+`maxActiveSubagents` accepts positive integers up to 100. Requests above the limit are rejected rather than queued. `maxIdleSubagents` accepts integers from 0 to 100; only idle agents whose completion has already been delivered are closed, and the agent that just finished is kept unless the limit is 0.
 
 When the built-in `default` type is active, spawn messages show a short reminder about custom configuration. Set `hideDefaultSubagentFooter` to `true` to hide it. The reminder is shown only in the user-facing spawn display, not in the tool result sent to the model.
 
@@ -193,7 +194,7 @@ Nested sub-agents are disabled by default to prevent unplanned recursive fan-out
 
 Ordinary children receive the child-only `subagent_complete` tool for returning their final deliverable. Current-session forks skip that extra tool to keep the parent's tool set and prompt cache intact; they return the deliverable as a normal final response. If any child finishes with an ordinary final response instead, that response is used as a fallback. Empty, errored, aborted, or truncated responses are reported as failures rather than silently treated as complete.
 
-Successful reusable agents stay alive in `idle` status instead of exiting, and each `subagent_continue` run reports completion normally with the same agent ID. Non-reusable agents, errored agents, and stopped agents leave active status and remain available in the recent fleet history. Switching or starting a new parent session stops current children, including idle ones, and clears the recent fleet history; reloading the extension preserves running and idle sub-agents plus recent fleet history, and queues completions until reload startup finishes. If a reload fails to load the extension, a 60-second watchdog stops orphaned children.
+Successful reusable agents stay alive in `idle` status instead of exiting, and each `subagent_continue` run reports completion normally with the same agent ID. When more than `maxIdleSubagents` are idle, the least recently used idle agents are closed without extra notifications; their results and activity remain in the recent fleet history. Non-reusable agents, errored agents, and stopped agents leave active status and remain available in the recent fleet history. Switching or starting a new parent session stops current children, including idle ones, and clears the recent fleet history; reloading the extension preserves running and idle sub-agents plus recent fleet history, and queues completions until reload startup finishes. If a reload fails to load the extension, a 60-second watchdog stops orphaned children.
 
 Activity and response previews are kept in bounded memory. Each sub-agent runs as a separate Pi child process; forked agents preserve the source session context, while ordinary tasks do not create persistent sessions. Current-session forks use a temporary branch-only fork source that is removed once the child goes idle or exits.
 

@@ -26,6 +26,7 @@ export interface FleetAgentSummary {
     | "completed"
     | "error"
     | "interrupted";
+  closeReason?: "idle_limit";
   taskTitle: string;
   startTime: number;
   endTime?: number;
@@ -99,6 +100,7 @@ function formatAgentId(id: string): string {
 
 /** Combined right-side roster label: duration plus token count (`02m30s·0.072Mt`). */
 function formatRosterState(agent: FleetAgentSummary): string {
+  if (agent.closeReason === "idle_limit") return "(closed: idle limit)";
   if (agent.status === "idle") return "(idle)";
   if (agent.status === "error") return "(error)";
   if (agent.status === "interrupted") return "(stopped)";
@@ -502,7 +504,9 @@ export class SubagentFleetComponent implements Component, Focusable {
     const lines: string[] = [];
     const identity = `${agent.agentType ?? "agent"} · ${agent.model ?? "model unknown"}`;
     const tokens = formatContextTokens(agent.contextTokens);
-    const state = `${statusGlyph(agent, this.theme)} ${agent.status} · ${formatDuration(agent)}${tokens ? ` · ${tokens}` : ""}`;
+    const statusText =
+      agent.closeReason === "idle_limit" ? "closed (idle limit)" : agent.status;
+    const state = `${statusGlyph(agent, this.theme)} ${statusText} · ${formatDuration(agent)}${tokens ? ` · ${tokens}` : ""}`;
     lines.push(
       rightAligned(
         this.theme.fg("muted", ` ${identity}`),
