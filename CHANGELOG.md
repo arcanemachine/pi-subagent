@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.13.0 - 2026-12-27
 
 - Add `maxIdleSubagents` (default `3`, `0` keeps none) to bound idle reusable sub-agents by closing the least recently used idle agents after their completion is delivered while retaining their results in fleet history.
 
