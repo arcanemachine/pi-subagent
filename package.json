@@ -61,6 +61,7 @@
   },
   "files": [
     "src",
+    "!src/index.test.ts",
     "CHANGELOG.md",
     "README.md",
     "LICENSE",
