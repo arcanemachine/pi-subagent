@@ -1461,11 +1461,11 @@ test("active status includes the robot suffix and trailing space", () => {
   __test.setMaxActiveSubagents(5);
   __test.addMockAgent("T-status");
 
-  assert.equal(__test.getStatusText(), "active subagents: 1/5 🤖 ");
+  assert.equal(__test.getStatusText(), "Active subagents: 1/5 🤖 ");
 
   __test.resetState();
   __test.addMockAgent("T-status-unlimited");
-  assert.equal(__test.getStatusText(), "active subagents: 1 🤖 ");
+  assert.equal(__test.getStatusText(), "Active subagents: 1 🤖 ");
 });
 
 test("formats spawn output for agents and users", async () => {
@@ -1934,7 +1934,7 @@ test("preserves active agents and restores status across reload", async () => {
     assert.equal(killCalls, 0);
     assert.equal(__test.getActiveAgentCount(), 1);
     assert.ok(
-      newStatuses.some((value) => value?.includes("active subagents: 1")),
+      newStatuses.some((value) => value?.includes("Active subagents: 1")),
     );
     await handlers2.get("resources_discover")?.[0]?.({ reason: "reload" }, {});
     await wait(10);

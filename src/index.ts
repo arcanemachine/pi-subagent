@@ -1723,7 +1723,7 @@ function getStatusText(): string {
   const countText = maxActiveSubagents
     ? `${activeCount}/${maxActiveSubagents}`
     : `${activeCount}`;
-  return `active subagents: ${countText} 🤖 `;
+  return `Active subagents: ${countText} 🤖 `;
 }
 
 function getSpawnLimitErrorMessage(attemptedCount = 1): string | null {
