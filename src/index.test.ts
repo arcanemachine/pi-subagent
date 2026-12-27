@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -4945,5 +4947,621 @@ test("resetState clears the active extension context", async () => {
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(agentDir, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+function claudeBridgeStateFilePath(
+  agentDir: string,
+  sessionId: string,
+): string {
+  const hash = createHash("sha256").update(sessionId, "utf16le").digest("hex");
+  return join(agentDir, "claude-bridge", "sessions", `s-${hash}.json`);
+}
+
+function makeValidClaudeBridgeState(overrides: Record<string, unknown> = {}) {
+  return {
+    version: 1,
+    ccSessionId: "cc-parent-session-uuid",
+    cwd: "/workspace",
+    model: "claude-opus-5-6[1m]",
+    promptDigest: "a".repeat(64),
+    digests: ["d1", "d2"],
+    uuids: ["u1", "u2"],
+    cuttable: [false, true],
+    ...overrides,
+  };
+}
+
+function createBridgeForkHarness(options: {
+  agentDir: string;
+  cwd: string;
+  provider?: string;
+  modelId?: string;
+  parentSessionId?: string;
+  systemPrompt?: string;
+  spawnImpl?: (...args: any[]) => any;
+}) {
+  const tools = new Map<string, any>();
+  extension({
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerCommand() {},
+    registerMessageRenderer() {},
+    on() {},
+    sendMessage() {},
+    getThinkingLevel: () => "high",
+  } as any);
+
+  const spawnCalls: Array<{ command: string; args: string[]; options: any }> =
+    [];
+  const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+
+  __test.setSpawnProcess(((command: string, args: string[], opts: any) => {
+    spawnCalls.push({ command, args, options: opts });
+    if (options.spawnImpl) {
+      return options.spawnImpl(command, args, opts);
+    }
+    const created = createFakeChildProcess();
+    procs.push(created);
+    return created.proc;
+  }) as any);
+
+  const parentSessionId = options.parentSessionId ?? "parent-bridge-session";
+  const header = {
+    type: "session",
+    version: 3,
+    id: parentSessionId,
+    timestamp: "2026-04-12T00:00:00.000Z",
+    cwd: options.cwd,
+  };
+  const userEntry = {
+    type: "message",
+    id: "u1",
+    parentId: null,
+    timestamp: "2026-04-12T00:00:01.000Z",
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "Parent turn" }],
+      timestamp: 1,
+    },
+  };
+  const toolCallEntry = {
+    type: "message",
+    id: "a1",
+    parentId: "u1",
+    timestamp: "2026-04-12T00:00:02.000Z",
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "call-1", name: "subagent_spawn" }],
+      timestamp: 2,
+    },
+  };
+
+  const ctx = {
+    cwd: options.cwd,
+    model: {
+      provider: options.provider ?? "claude-bridge",
+      id: options.modelId ?? "claude-opus-5-6",
+    },
+    getSystemPrompt: () => options.systemPrompt ?? "Parent effective prompt",
+    sessionManager: {
+      getSessionFile: () => join(options.cwd, "parent.jsonl"),
+      getSessionId: () => parentSessionId,
+      getLeafEntry: () => toolCallEntry,
+      getBranch: (leafId?: string) =>
+        leafId === "u1" ? [userEntry] : [userEntry, toolCallEntry],
+      getHeader: () => header,
+    },
+  };
+
+  return {
+    spawnTool: tools.get("subagent_spawn"),
+    spawnCalls,
+    procs,
+    ctx,
+    parentSessionId,
+  };
+}
+
+test("claude-bridge fork seeds child bridge state, passes --session-id, preserves parent prompt, and leaves parent state untouched", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousEnv = {
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_SUBAGENT_DISABLE_RECURSION: process.env.PI_SUBAGENT_DISABLE_RECURSION,
+    PI_SUBAGENT_FORK_CHILD: process.env.PI_SUBAGENT_FORK_CHILD,
+    PI_SUBAGENT_FORK_PARENT_SESSION_ID:
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+    PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE:
+      process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+  };
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_FORK_CHILD;
+  delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+  delete process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
+
+  try {
+    const parentSessionId = "parent-bridge-session-1";
+    const parentState = makeValidClaudeBridgeState();
+    const parentStatePath = claudeBridgeStateFilePath(
+      agentDir,
+      parentSessionId,
+    );
+    mkdirSync(join(agentDir, "claude-bridge", "sessions"), { recursive: true });
+    const parentRaw = JSON.stringify(parentState);
+    writeFileSync(parentStatePath, parentRaw, "utf8");
+
+    const expectedSystemPrompt =
+      'Base prompt\n\nYou are connected to the inter-agent message bus as "leader".';
+    const harness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+      systemPrompt: expectedSystemPrompt,
+    });
+
+    await harness.spawnTool.execute(
+      "call-fork-bridge",
+      { agent: "fork", task: "inspect cache" },
+      undefined,
+      undefined,
+      harness.ctx,
+    );
+
+    assert.equal(harness.spawnCalls.length, 1);
+    const args = harness.spawnCalls[0]!.args;
+    const forkIdx = args.indexOf("--fork");
+    const sessionIdIdx = args.indexOf("--session-id");
+    assert.ok(forkIdx >= 0);
+    assert.ok(sessionIdIdx >= 0);
+    const childSessionId = args[sessionIdIdx + 1];
+    assert.ok(childSessionId);
+    assert.notEqual(childSessionId, parentSessionId);
+
+    const childStatePath = claudeBridgeStateFilePath(agentDir, childSessionId);
+    assert.equal(existsSync(childStatePath), true);
+    assert.deepEqual(
+      JSON.parse(readFileSync(childStatePath, "utf8")),
+      parentState,
+    );
+    // Parent state file is completely untouched.
+    assert.equal(readFileSync(parentStatePath, "utf8"), parentRaw);
+
+    const promptFile =
+      harness.spawnCalls[0]!.options?.env?.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
+    assert.ok(promptFile);
+    assert.equal(readFileSync(promptFile, "utf8"), expectedSystemPrompt);
+
+    // Once the child emits an RPC event and exits cleanly, its bridge state stays intact.
+    const proc = harness.procs[0]!.proc;
+    (proc.stdout as EventEmitter).emit(
+      "data",
+      Buffer.from(`${JSON.stringify({ type: "agent_start" })}\n`),
+    );
+    proc.emit("exit", 0, null);
+    assert.equal(existsSync(childStatePath), true);
+    assert.equal(existsSync(promptFile), false);
+    assert.equal(readFileSync(parentStatePath, "utf8"), parentRaw);
+  } finally {
+    __test.resetState();
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("non-claude-bridge forks and non-fork claude-bridge agents do not seed bridge state or prompt file", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": {
+      agents: {
+        opus: {
+          model: "claude-bridge/claude-opus-5-6",
+          thinkingLevel: "high",
+        },
+      },
+    },
+  });
+  const cwd = createProjectSettings({});
+  const previousEnv = {
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_SUBAGENT_DISABLE_RECURSION: process.env.PI_SUBAGENT_DISABLE_RECURSION,
+    PI_SUBAGENT_FORK_CHILD: process.env.PI_SUBAGENT_FORK_CHILD,
+    PI_SUBAGENT_FORK_PARENT_SESSION_ID:
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+    PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE:
+      process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+  };
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_FORK_CHILD;
+  delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+  delete process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
+
+  try {
+    const parentSessionId = "parent-noop-session";
+    const sessionsDir = join(agentDir, "claude-bridge", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const parentStatePath = claudeBridgeStateFilePath(
+      agentDir,
+      parentSessionId,
+    );
+    writeFileSync(
+      parentStatePath,
+      JSON.stringify(makeValidClaudeBridgeState()),
+      "utf8",
+    );
+
+    // 1. Fork on a non-claude-bridge provider.
+    const otherProviderHarness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      provider: "openai",
+      modelId: "gpt-6.1-sol",
+      parentSessionId,
+    });
+    await otherProviderHarness.spawnTool.execute(
+      "call-other-provider",
+      { agent: "fork", task: "check other provider" },
+      undefined,
+      undefined,
+      otherProviderHarness.ctx,
+    );
+    assert.equal(
+      otherProviderHarness.spawnCalls[0]!.args.includes("--session-id"),
+      false,
+    );
+    assert.equal(
+      otherProviderHarness.spawnCalls[0]!.options?.env
+        ?.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+      undefined,
+    );
+    assert.equal(readdirSync(sessionsDir).length, 1);
+    otherProviderHarness.procs[0]!.proc.emit("exit", 0, null);
+
+    // 2. Non-fork agent on claude-bridge provider.
+    __test.resetState();
+    const nonForkHarness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      provider: "claude-bridge",
+      modelId: "claude-opus-5-6",
+      parentSessionId,
+    });
+    await nonForkHarness.spawnTool.execute(
+      "call-non-fork",
+      { agent: "opus", task: "regular subagent" },
+      undefined,
+      undefined,
+      nonForkHarness.ctx,
+    );
+    assert.equal(
+      nonForkHarness.spawnCalls[0]!.args.includes("--session-id"),
+      false,
+    );
+    assert.equal(
+      nonForkHarness.spawnCalls[0]!.args.includes("--no-session"),
+      true,
+    );
+    assert.equal(
+      nonForkHarness.spawnCalls[0]!.options?.env
+        ?.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+      undefined,
+    );
+    assert.equal(readdirSync(sessionsDir).length, 1);
+    nonForkHarness.procs[0]!.proc.emit("exit", 0, null);
+  } finally {
+    __test.resetState();
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("claude-bridge fork falls back safely when parent bridge state is missing or invalid", async () => {
+  const invalidPayloads: Array<{ label: string; content: string | null }> = [
+    { label: "missing", content: null },
+    { label: "malformed JSON", content: "{not-json" },
+    {
+      label: "unsupported version",
+      content: JSON.stringify(makeValidClaudeBridgeState({ version: 2 })),
+    },
+    {
+      label: "empty promptDigest",
+      content: JSON.stringify(makeValidClaudeBridgeState({ promptDigest: "" })),
+    },
+    {
+      label: "misaligned arrays",
+      content: JSON.stringify(
+        makeValidClaudeBridgeState({ digests: ["d1"], uuids: ["u1", "u2"] }),
+      ),
+    },
+    {
+      label: "cuttable null uuid",
+      content: JSON.stringify(
+        makeValidClaudeBridgeState({
+          digests: ["d1"],
+          uuids: [null],
+          cuttable: [true],
+        }),
+      ),
+    },
+  ];
+
+  const previousEnv = {
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_SUBAGENT_DISABLE_RECURSION: process.env.PI_SUBAGENT_DISABLE_RECURSION,
+    PI_SUBAGENT_FORK_CHILD: process.env.PI_SUBAGENT_FORK_CHILD,
+    PI_SUBAGENT_FORK_PARENT_SESSION_ID:
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+    PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE:
+      process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+  };
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_FORK_CHILD;
+  delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+  delete process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
+
+  try {
+    for (const testCase of invalidPayloads) {
+      __test.resetState();
+      const agentDir = createAgentSettingsDir({});
+      const cwd = createProjectSettings({});
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      try {
+        const parentSessionId = `parent-invalid-${testCase.label}`;
+        const sessionsDir = join(agentDir, "claude-bridge", "sessions");
+        const parentStatePath = claudeBridgeStateFilePath(
+          agentDir,
+          parentSessionId,
+        );
+        if (testCase.content !== null) {
+          mkdirSync(sessionsDir, { recursive: true });
+          writeFileSync(parentStatePath, testCase.content, "utf8");
+        }
+
+        const harness = createBridgeForkHarness({
+          agentDir,
+          cwd,
+          parentSessionId,
+        });
+        await harness.spawnTool.execute(
+          `call-${testCase.label}`,
+          { agent: "fork", task: `fallback ${testCase.label}` },
+          undefined,
+          undefined,
+          harness.ctx,
+        );
+
+        const args = harness.spawnCalls[0]!.args;
+        assert.ok(args.includes("--fork"), testCase.label);
+        assert.equal(args.includes("--session-id"), false, testCase.label);
+        if (testCase.content !== null) {
+          assert.equal(readdirSync(sessionsDir).length, 1, testCase.label);
+          assert.equal(
+            readFileSync(parentStatePath, "utf8"),
+            testCase.content,
+            testCase.label,
+          );
+        } else {
+          assert.equal(existsSync(sessionsDir), false, testCase.label);
+        }
+        harness.procs[0]!.proc.emit("exit", 0, null);
+      } finally {
+        __test.resetState();
+        rmSync(agentDir, { recursive: true, force: true });
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("claude-bridge fork cleans up seeded child state on synchronous throw, async spawn error, and pre-RPC crash", async () => {
+  const previousEnv = {
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_SUBAGENT_DISABLE_RECURSION: process.env.PI_SUBAGENT_DISABLE_RECURSION,
+    PI_SUBAGENT_FORK_CHILD: process.env.PI_SUBAGENT_FORK_CHILD,
+    PI_SUBAGENT_FORK_PARENT_SESSION_ID:
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+    PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE:
+      process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+  };
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+  delete process.env.PI_SUBAGENT_FORK_CHILD;
+  delete process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+  delete process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
+
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const parentSessionId = "parent-cleanup-session";
+    const sessionsDir = join(agentDir, "claude-bridge", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const parentStatePath = claudeBridgeStateFilePath(
+      agentDir,
+      parentSessionId,
+    );
+    const parentRaw = JSON.stringify(makeValidClaudeBridgeState());
+    writeFileSync(parentStatePath, parentRaw, "utf8");
+
+    // 1. Synchronous throw from spawnProcess.
+    __test.resetState();
+    let seenChildId: string | undefined;
+    const syncThrowHarness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+      spawnImpl: (_command, args: string[]) => {
+        seenChildId = args[args.indexOf("--session-id") + 1];
+        assert.ok(seenChildId);
+        assert.equal(
+          existsSync(claudeBridgeStateFilePath(agentDir, seenChildId)),
+          true,
+        );
+        throw new Error("spawn EACCES");
+      },
+    });
+    await assert.rejects(
+      syncThrowHarness.spawnTool.execute(
+        "call-sync-throw",
+        { agent: "fork", task: "boom" },
+        undefined,
+        undefined,
+        syncThrowHarness.ctx,
+      ),
+      /spawn EACCES/,
+    );
+    assert.equal(
+      existsSync(claudeBridgeStateFilePath(agentDir, seenChildId!)),
+      false,
+    );
+    assert.equal(readFileSync(parentStatePath, "utf8"), parentRaw);
+
+    // 2. Async process error before any RPC event.
+    __test.resetState();
+    const asyncErrHarness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+    });
+    await asyncErrHarness.spawnTool.execute(
+      "call-async-error",
+      { agent: "fork", task: "enoent" },
+      undefined,
+      undefined,
+      asyncErrHarness.ctx,
+    );
+    const errChildId =
+      asyncErrHarness.spawnCalls[0]!.args[
+        asyncErrHarness.spawnCalls[0]!.args.indexOf("--session-id") + 1
+      ]!;
+    const errChildPath = claudeBridgeStateFilePath(agentDir, errChildId);
+    assert.equal(existsSync(errChildPath), true);
+    asyncErrHarness.procs[0]!.proc.emit("error", new Error("spawn pi ENOENT"));
+    assert.equal(existsSync(errChildPath), false);
+    assert.equal(readFileSync(parentStatePath, "utf8"), parentRaw);
+
+    // 3. Non-zero exit before any RPC event.
+    __test.resetState();
+    const crashHarness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+    });
+    await crashHarness.spawnTool.execute(
+      "call-early-crash",
+      { agent: "fork", task: "crash" },
+      undefined,
+      undefined,
+      crashHarness.ctx,
+    );
+    const crashChildId =
+      crashHarness.spawnCalls[0]!.args[
+        crashHarness.spawnCalls[0]!.args.indexOf("--session-id") + 1
+      ]!;
+    const crashChildPath = claudeBridgeStateFilePath(agentDir, crashChildId);
+    assert.equal(existsSync(crashChildPath), true);
+    crashHarness.procs[0]!.proc.emit("exit", 1, null);
+    assert.equal(existsSync(crashChildPath), false);
+    assert.equal(readFileSync(parentStatePath, "utf8"), parentRaw);
+  } finally {
+    __test.resetState();
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("forked child registers before_agent_start to preserve inherited system prompt and falls back if file is missing", async () => {
+  __test.resetState();
+  const tempDir = mkdtempSync(join(tmpdir(), "pi-subagent-prompt-test-"));
+  const promptFile = join(tempDir, "system-prompt.txt");
+  const expectedPrompt =
+    'Parent system prompt\n\nYou are connected to the inter-agent message bus as "leader".';
+  writeFileSync(promptFile, expectedPrompt, "utf8");
+
+  const previousEnv = {
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_SUBAGENT_DISABLE_RECURSION: process.env.PI_SUBAGENT_DISABLE_RECURSION,
+    PI_SUBAGENT_FORK_CHILD: process.env.PI_SUBAGENT_FORK_CHILD,
+    PI_SUBAGENT_FORK_PARENT_SESSION_ID:
+      process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+    PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE:
+      process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+  };
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_DISABLE_RECURSION;
+
+  const collectHandlers = () => {
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (...args: any[]) => any) {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    return handlers;
+  };
+
+  try {
+    process.env.PI_SUBAGENT_FORK_CHILD = "1";
+    process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID = "parent-session";
+    process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE = promptFile;
+    const handlers = collectHandlers();
+    const beforeAgentStart = handlers.get("before_agent_start")?.[0];
+    assert.ok(beforeAgentStart);
+
+    // Delete file to verify the prompt was cached in memory for continuations.
+    rmSync(promptFile, { force: true });
+    assert.deepEqual(await beforeAgentStart({ systemPrompt: "child prompt" }), {
+      systemPrompt: expectedPrompt,
+    });
+
+    // Missing file fails safe without registering before_agent_start.
+    __test.resetState();
+    process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE = join(
+      tempDir,
+      "does-not-exist.txt",
+    );
+    const fallbackHandlers = collectHandlers();
+    assert.equal(fallbackHandlers.get("before_agent_start"), undefined);
+  } finally {
+    __test.resetState();
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

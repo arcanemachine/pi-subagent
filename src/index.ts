@@ -21,10 +21,13 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 import { spawn, ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -111,6 +114,7 @@ interface SubAgent {
   completionNotified?: boolean;
   lastStateChangeAt?: number;
   forkSourceCleanup?: () => void;
+  bridgeStateFailureCleanup?: () => void;
   checkinSupported?: boolean;
   /** Without `subagent_complete`, the deliverable is the final response. */
   completesByResponse?: boolean;
@@ -436,11 +440,14 @@ function buildSubAgentArgs(
   fork?: string,
   tools?: string[],
   excludeTools?: string[],
+  sessionId?: string,
 ): string[] {
   const args = [
     "--mode",
     "rpc",
-    ...(fork ? ["--fork", fork] : ["--no-session"]),
+    ...(fork
+      ? ["--fork", fork, ...(sessionId ? ["--session-id", sessionId] : [])]
+      : ["--no-session"]),
     "--model",
     model,
     "--thinking",
@@ -783,7 +790,155 @@ function formatTaskWithContext(task: string, extraContext?: string): string {
     : `Additional context:\n${extraContext.trim()}\n\nTask:\n${task}`;
 }
 
+const CLAUDE_BRIDGE_PROVIDER = "claude-bridge";
+const CLAUDE_BRIDGE_STATE_VERSION = 1;
+
+function isClaudeBridgeModel(model: string | undefined): boolean {
+  if (!model) return false;
+  const slashIndex = model.indexOf("/");
+  if (slashIndex <= 0) return false;
+  return (
+    model.slice(0, slashIndex).trim().toLowerCase() === CLAUDE_BRIDGE_PROVIDER
+  );
+}
+
+function getClaudeBridgeSessionsDir(agentDir = getAgentDir()): string {
+  return join(agentDir, "claude-bridge", "sessions");
+}
+
+function getClaudeBridgeSessionStatePath(
+  piSessionId: string,
+  agentDir = getAgentDir(),
+): string {
+  const hash = createHash("sha256")
+    .update(piSessionId, "utf16le")
+    .digest("hex");
+  return join(getClaudeBridgeSessionsDir(agentDir), `s-${hash}.json`);
+}
+
+function parseClaudeBridgeSessionState(
+  raw: string,
+): Record<string, unknown> | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value) || value.version !== CLAUDE_BRIDGE_STATE_VERSION) {
+    return null;
+  }
+  for (const key of ["ccSessionId", "cwd", "model", "promptDigest"] as const) {
+    if (typeof value[key] !== "string" || value[key] === "") {
+      return null;
+    }
+  }
+  const { digests, uuids, cuttable } = value;
+  if (
+    !Array.isArray(digests) ||
+    !Array.isArray(uuids) ||
+    !Array.isArray(cuttable) ||
+    digests.length !== uuids.length ||
+    digests.length !== cuttable.length
+  ) {
+    return null;
+  }
+  for (let i = 0; i < digests.length; i++) {
+    const uuid = uuids[i];
+    if (
+      typeof digests[i] !== "string" ||
+      typeof cuttable[i] !== "boolean" ||
+      (uuid !== null && (typeof uuid !== "string" || uuid.length === 0)) ||
+      (uuid === null && cuttable[i])
+    ) {
+      return null;
+    }
+  }
+  return {
+    version: CLAUDE_BRIDGE_STATE_VERSION,
+    ccSessionId: value.ccSessionId,
+    cwd: value.cwd,
+    model: value.model,
+    promptDigest: value.promptDigest,
+    digests: [...digests],
+    uuids: [...uuids],
+    cuttable: [...cuttable],
+  };
+}
+
+type SeededClaudeBridgeState = {
+  childSessionId: string;
+  statePath: string;
+  cleanup: () => void;
+};
+
+function seedClaudeBridgeForkState(
+  parentSessionId: string,
+  agentDir = getAgentDir(),
+): SeededClaudeBridgeState | undefined {
+  let tempPath: string | undefined;
+  try {
+    const parentStatePath = getClaudeBridgeSessionStatePath(
+      parentSessionId,
+      agentDir,
+    );
+    const raw = readFileSync(parentStatePath, "utf8");
+    const parsed = parseClaudeBridgeSessionState(raw);
+    if (!parsed) return undefined;
+
+    const childSessionId = randomUUID();
+    const sessionsDir = getClaudeBridgeSessionsDir(agentDir);
+    const childStatePath = getClaudeBridgeSessionStatePath(
+      childSessionId,
+      agentDir,
+    );
+    tempPath = join(sessionsDir, `.pi-subagent-${randomUUID()}.tmp`);
+    writeFileSync(tempPath, JSON.stringify(parsed), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    chmodSync(tempPath, 0o600);
+    renameSync(tempPath, childStatePath);
+    tempPath = undefined;
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        rmSync(childStatePath, { force: true });
+      } catch {}
+    };
+    return { childSessionId, statePath: childStatePath, cleanup };
+  } catch {
+    if (tempPath) {
+      try {
+        rmSync(tempPath, { force: true });
+      } catch {}
+    }
+    return undefined;
+  }
+}
+
+function readForkSystemPromptFile(): string | undefined {
+  const promptFile = process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE?.trim();
+  if (!promptFile) return undefined;
+  try {
+    const content = readFileSync(promptFile, "utf8");
+    return content.length > 0 ? content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function registerForkSessionAffinityHooks(pi: ExtensionAPI): void {
+  const inheritedSystemPrompt = readForkSystemPromptFile();
+  if (inheritedSystemPrompt !== undefined) {
+    pi.on("before_agent_start", () => ({
+      systemPrompt: inheritedSystemPrompt,
+    }));
+  }
+
   const parentSessionId =
     process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID?.trim();
   if (!parentSessionId) return;
@@ -981,6 +1136,13 @@ function cleanupForkSource(agent: SubAgent): void {
   const cleanup = agent.forkSourceCleanup;
   if (!cleanup) return;
   agent.forkSourceCleanup = undefined;
+  cleanup();
+}
+
+function cleanupSeededBridgeState(agent: SubAgent): void {
+  const cleanup = agent.bridgeStateFailureCleanup;
+  if (!cleanup) return;
+  agent.bridgeStateFailureCleanup = undefined;
   cleanup();
 }
 
@@ -1227,6 +1389,7 @@ function handleSubAgentEvent(
   event: Record<string, any>,
 ): void {
   agent.receivedEvent = true;
+  agent.bridgeStateFailureCleanup = undefined;
   agent.lastActivity = Date.now();
 
   if (event.type === "agent_start") {
@@ -1416,11 +1579,13 @@ function assistantMessageHasToolCalls(message: unknown): boolean {
 type PreparedForkSource = {
   path: string;
   parentSessionId: string;
+  systemPromptFile?: string;
   cleanup: () => void;
 };
 
 function prepareCurrentSessionForkSource(
   ctx: ExtensionContext,
+  preserveSystemPrompt = false,
 ): PreparedForkSource {
   if (!ctx.sessionManager.getSessionFile()) {
     throw new Error(
@@ -1463,6 +1628,19 @@ function prepareCurrentSessionForkSource(
       .join("\n");
     writeFileSync(path, `${lines}\n`, { mode: 0o600 });
 
+    let systemPromptFile: string | undefined;
+    if (preserveSystemPrompt && typeof ctx.getSystemPrompt === "function") {
+      try {
+        const systemPrompt = ctx.getSystemPrompt();
+        if (typeof systemPrompt === "string" && systemPrompt.length > 0) {
+          systemPromptFile = join(tempDir, "system-prompt.txt");
+          writeFileSync(systemPromptFile, systemPrompt, { mode: 0o600 });
+        }
+      } catch {
+        systemPromptFile = undefined;
+      }
+    }
+
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
@@ -1471,7 +1649,7 @@ function prepareCurrentSessionForkSource(
         rmSync(tempDir, { recursive: true, force: true });
       } catch {}
     };
-    return { path, parentSessionId, cleanup };
+    return { path, parentSessionId, systemPromptFile, cleanup };
   } catch (error) {
     try {
       rmSync(tempDir, { recursive: true, force: true });
@@ -1484,6 +1662,7 @@ type PreparedProfileFork = {
   fork?: string;
   forkCurrent: boolean;
   parentSessionId?: string;
+  systemPromptFile?: string;
   cleanup?: () => void;
 };
 
@@ -1493,11 +1672,15 @@ function prepareProfileFork(
   forkCurrent = false,
 ): PreparedProfileFork {
   if (forkCurrent) {
-    const prepared = prepareCurrentSessionForkSource(ctx);
+    const prepared = prepareCurrentSessionForkSource(
+      ctx,
+      isClaudeBridgeModel(profile.model),
+    );
     return {
       fork: prepared.path,
       forkCurrent: true,
       parentSessionId: prepared.parentSessionId,
+      systemPromptFile: prepared.systemPromptFile,
       cleanup: prepared.cleanup,
     };
   }
@@ -1531,6 +1714,7 @@ function spawnSubAgent(
   reusable = false,
   tools?: string[],
   excludeTools?: string[],
+  forkSystemPromptFile?: string,
 ): SubAgent {
   const id = String(persistedState.nextAgentId++);
   // Configured session-ID/path forks stay one-shot; current-session forks may
@@ -1538,6 +1722,10 @@ function spawnSubAgent(
   const agentReusable = reusable && (forkCurrent || !fork);
   const completesByResponse =
     forkCurrent && !isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
+  const seededBridgeState =
+    forkCurrent && forkParentSessionId && isClaudeBridgeModel(model)
+      ? seedClaudeBridgeForkState(forkParentSessionId)
+      : undefined;
 
   const args = buildSubAgentArgs(
     model,
@@ -1545,6 +1733,7 @@ function spawnSubAgent(
     fork,
     tools,
     excludeTools,
+    seededBridgeState?.childSessionId,
   );
 
   const childEnv: NodeJS.ProcessEnv = {
@@ -1564,9 +1753,15 @@ function spawnSubAgent(
     } else {
       delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
     }
+    if (forkSystemPromptFile) {
+      childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE = forkSystemPromptFile;
+    } else {
+      delete childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
+    }
   } else {
     delete childEnv.PI_SUBAGENT_FORK_CHILD;
     delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+    delete childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
     childEnv.PI_SUBAGENT_CHILD = "1";
     if (!allowNestedSubagents) {
       childEnv.PI_SUBAGENT_DISABLE_RECURSION = "1";
@@ -1582,6 +1777,7 @@ function spawnSubAgent(
       env: childEnv,
     });
   } catch (error) {
+    seededBridgeState?.cleanup();
     forkCleanup?.();
     throw error;
   }
@@ -1606,6 +1802,7 @@ function spawnSubAgent(
     receivedEvent: false,
     reusable: agentReusable,
     forkSourceCleanup: forkCleanup,
+    bridgeStateFailureCleanup: seededBridgeState?.cleanup,
     completesByResponse,
     checkinSupported:
       !forkCurrent &&
@@ -1615,6 +1812,7 @@ function spawnSubAgent(
 
   proc.on("error", (error) => {
     console.error(`Failed to spawn sub-agent ${id}:`, error);
+    cleanupSeededBridgeState(agent);
     cleanupForkSource(agent);
     agent.failureReason = "process_error";
     agent.lastAssistantError = error.message;
@@ -1655,6 +1853,9 @@ function spawnSubAgent(
   proc.on("exit", (code, signal) => {
     clearSubAgentTimeout(agent);
     clearSubAgentShutdown(agent);
+    if (code !== 0 || signal !== null) {
+      cleanupSeededBridgeState(agent);
+    }
     cleanupForkSource(agent);
     agent.processExited = true;
     agent.exitCode = code ?? undefined;
@@ -3087,6 +3288,7 @@ export default function (pi: ExtensionAPI) {
             profile.reusable === true,
             profile.tools,
             profile.excludeTools,
+            preparedFork.systemPromptFile,
           );
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
 
@@ -3352,6 +3554,7 @@ export default function (pi: ExtensionAPI) {
         resolveSpawnReusable(profile, params.reusable),
         profile.tools,
         profile.excludeTools,
+        preparedFork.systemPromptFile,
       );
 
       return {
