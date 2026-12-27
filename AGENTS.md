@@ -16,6 +16,8 @@ npm run build
 npm pack --dry-run
 ```
 
+Inside a sub-agent, unset the inherited variables or many tests fail: `env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_DISABLE_RECURSION -u PI_SUBAGENT_FORK_CHILD -u PI_SUBAGENT_FORK_PARENT_SESSION_ID -u PI_SUBAGENT_KEEP_ALIVE npm run test`.
+
 ## Commit Style
 
 Match existing commits:
@@ -29,7 +31,7 @@ Match existing commits:
 - Sub-agents run via `pi --mode rpc` with `--no-session` or `--fork`
 - Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key`, and block `subagent_*` calls except `subagent_complete` without changing the tool set
 - Fork prompts frame the child as the same assistant forked into a parallel branch; inherited history is background context only, not the assignment
-- Reusable agents (`reusable: true`, or explicit runtime opt-in for profiles with unset `reusable` and the built-in `fork`; never string-`fork` profiles; configured `reusable: false` forbids opt-in) stay alive in `idle` after successful completion; `PI_SUBAGENT_KEEP_ALIVE=1` makes `subagent_complete` skip `ctx.shutdown()`, idle agents are excluded from `maxActiveSubagents`, and continuation sends a follow-up prompt over the same RPC process
+- Reusable agents (`reusable: true`, or explicit runtime opt-in for profiles with unset `reusable` and the built-in `fork`; never string-`fork` profiles; configured `reusable: false` forbids opt-in) stay alive in `idle` after successful completion; `PI_SUBAGENT_KEEP_ALIVE=1` makes `subagent_complete` skip `ctx.shutdown()`, idle agents are excluded from `maxActiveSubagents` and limited by `maxIdleSubagents` (least recently used closed first), and continuation sends a follow-up prompt over the same RPC process
 - Per-agent `tools`/`excludeTools` map to Pi `--tools`/`--exclude-tools` CLI flags; built-in `fork` never applies them so the parent tool set and cache prefix stay intact
 - Always kill processes on `session_before_switch` (reason: "new")
 - Widget updates use `ctx.ui.setWidget()` and `ctx.ui.setStatus()`
