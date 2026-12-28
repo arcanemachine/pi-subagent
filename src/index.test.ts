@@ -5333,9 +5333,12 @@ function createBridgeForkHarness(options: {
   spawnImpl?: (...args: any[]) => any;
 }) {
   const tools = new Map<string, any>();
+  const commands: Array<{ name: string; command: any }> = [];
+  const notifications: Array<{ message: string; level: string }> = [];
   extension({
     registerTool: (tool: any) => tools.set(tool.name, tool),
-    registerCommand() {},
+    registerCommand: (name: string, command: any) =>
+      commands.push({ name, command }),
     registerMessageRenderer() {},
     on() {},
     sendMessage() {},
@@ -5389,6 +5392,12 @@ function createBridgeForkHarness(options: {
 
   const ctx = {
     cwd: options.cwd,
+    isProjectTrusted: () => true,
+    ui: {
+      notify(message: string, level = "info") {
+        notifications.push({ message, level });
+      },
+    },
     model: {
       provider: options.provider ?? "claude-bridge",
       id: options.modelId ?? "claude-opus-5-6",
@@ -5410,6 +5419,8 @@ function createBridgeForkHarness(options: {
     procs,
     ctx,
     parentSessionId,
+    commands,
+    notifications,
   };
 }
 
@@ -5927,5 +5938,331 @@ test("forked child registers before_agent_start to preserve inherited system pro
       else process.env[key] = value;
     }
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("fork spawn overrides pass model and thinking level to the child", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": {
+      agents: { worker: { model: "provider/worker" } },
+    },
+  });
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const harness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      provider: "claude-bridge",
+      modelId: "claude-opus-5-6",
+    });
+    const run = async (params: Record<string, unknown>) =>
+      harness.spawnTool.execute(
+        `call-${harness.spawnCalls.length}`,
+        { task: "inspect", agent: "fork", ...params },
+        undefined,
+        undefined,
+        harness.ctx,
+      );
+
+    const modelOnly = await run({ model: "provider/other-model" });
+    assert.deepEqual(harness.spawnCalls[0]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "high",
+    ]);
+    assert.equal(modelOnly.details.model, "provider/other-model");
+    assert.equal(modelOnly.details.thinkingLevel, "high");
+
+    await run({ thinking_level: "low" });
+    assert.deepEqual(harness.spawnCalls[1]!.args.slice(-4), [
+      "--model",
+      "claude-bridge/claude-opus-5-6",
+      "--thinking",
+      "low",
+    ]);
+
+    await run({ model: "provider/other-model:medium" });
+    assert.deepEqual(harness.spawnCalls[2]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "medium",
+    ]);
+
+    await run({ model: "provider/other-model:medium", thinking_level: "max" });
+    assert.deepEqual(harness.spawnCalls[3]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "max",
+    ]);
+
+    await harness.spawnTool.execute(
+      "call-no-parent-model",
+      { task: "inspect", agent: "fork", model: "provider/other-model" },
+      undefined,
+      undefined,
+      { ...harness.ctx, model: undefined },
+    );
+    assert.deepEqual(harness.spawnCalls[4]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "high",
+    ]);
+
+    const rejectedWorker = await run({ agent: "worker", model: "provider/x" });
+    assert.equal(rejectedWorker.isError, true);
+    assert.equal(rejectedWorker.details.reason, "fork_override_unsupported");
+    const rejectedWorkerThinking = await run({
+      agent: "worker",
+      thinking_level: "low",
+    });
+    assert.equal(
+      rejectedWorkerThinking.details.reason,
+      "fork_override_unsupported",
+    );
+    const rejectedEmpty = await run({ model: "  " });
+    assert.equal(rejectedEmpty.details.reason, "invalid_model");
+    const rejectedLevel = await run({ thinking_level: "ludicrous" });
+    assert.equal(rejectedLevel.details.reason, "invalid_thinking_level");
+    assert.equal(harness.spawnCalls.length, 5);
+    assert.equal(harness.notifications.length, 0);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("fork command parses model, thinking, and timeout prefixes before the task", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": {
+      agents: { worker: { model: "provider/worker" } },
+    },
+  });
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const harness = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      provider: "claude-bridge",
+      modelId: "claude-opus-5-6",
+    });
+    const command = harness.commands.find(
+      (entry) => entry.name === "subagent",
+    )!.command;
+
+    await command.handler(
+      "spawn:fork model:provider/other-model thinking:low timeout:120 review the diff",
+      harness.ctx,
+    );
+    assert.equal(harness.spawnCalls.length, 1);
+    assert.deepEqual(harness.spawnCalls[0]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "low",
+    ]);
+    const prompt = JSON.parse(harness.procs[0]!.writes[0] ?? "{}")
+      .message as string;
+    assert.match(prompt, /review the diff/);
+    assert.ok(!prompt.includes("model:"));
+
+    await command.handler(
+      "spawn:fork thinking:medium model:provider/other-model second task",
+      harness.ctx,
+    );
+    assert.deepEqual(harness.spawnCalls[1]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "medium",
+    ]);
+
+    await command.handler(
+      "spawn:fork model:provider/other-model:max task with suffix",
+      harness.ctx,
+    );
+    assert.deepEqual(harness.spawnCalls[2]!.args.slice(-4), [
+      "--model",
+      "provider/other-model",
+      "--thinking",
+      "max",
+    ]);
+
+    await command.handler(
+      "spawn:fork model:provider/a model:provider/b duplicate",
+      harness.ctx,
+    );
+    await command.handler("spawn:fork thinking:bogus invalid", harness.ctx);
+    await command.handler("spawn:fork model: timeout missing", harness.ctx);
+    await command.handler(
+      "spawn:worker model:provider/x unsupported",
+      harness.ctx,
+    );
+    await command.handler("spawn:fork model:provider/x", harness.ctx);
+    assert.equal(harness.spawnCalls.length, 3);
+    const errors = harness.notifications.filter(
+      (entry) => entry.level === "error",
+    );
+    assert.equal(errors.length, 5);
+    assert.equal(harness.notifications.length, 8);
+    assert.match(errors[0]!.message, /Duplicate model/);
+    assert.match(errors[1]!.message, /Invalid thinking_level/);
+    assert.match(errors[2]!.message, /Invalid model/);
+    assert.match(errors[3]!.message, /only supported for the `fork` agent/);
+    assert.match(errors[4]!.message, /Usage: \/subagent spawn/);
+
+    await command.handler("spawn:fork timeout: review the diff", harness.ctx);
+    assert.equal(harness.spawnCalls.length, 4);
+    assert.match(
+      JSON.parse(harness.procs[3]!.writes[0] ?? "{}").message,
+      /timeout: review the diff/,
+    );
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("fork cache identity is kept for same-model thinking overrides and skipped across models", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const parentSessionId = "parent-identity-session";
+    const sessionsDir = join(agentDir, "claude-bridge", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(
+      claudeBridgeStateFilePath(agentDir, parentSessionId),
+      JSON.stringify(makeValidClaudeBridgeState()),
+      "utf8",
+    );
+
+    const sameModel = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+    });
+    await sameModel.spawnTool.execute(
+      "call-same-model",
+      { agent: "fork", task: "same model", thinking_level: "low" },
+      undefined,
+      undefined,
+      sameModel.ctx,
+    );
+    const sameArgs = sameModel.spawnCalls[0]!.args;
+    const sameSessionIndex = sameArgs.indexOf("--session-id");
+    assert.ok(sameSessionIndex >= 0);
+    assert.ok(
+      existsSync(
+        claudeBridgeStateFilePath(agentDir, sameArgs[sameSessionIndex + 1]!),
+      ),
+    );
+    assert.equal(
+      sameModel.spawnCalls[0]!.options.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+      parentSessionId,
+    );
+    assert.ok(
+      sameModel.spawnCalls[0]!.options.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+    );
+    sameModel.procs[0]!.proc.emit("exit", 0, null);
+    const sessionsAfterSameModel = readdirSync(sessionsDir).length;
+    assert.equal(sessionsAfterSameModel, 2);
+
+    __test.resetState();
+    const crossProvider = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+    });
+    await crossProvider.spawnTool.execute(
+      "call-cross-provider",
+      { agent: "fork", task: "cross provider", model: "openai/gpt-6.1-sol" },
+      undefined,
+      undefined,
+      crossProvider.ctx,
+    );
+    const crossArgs = crossProvider.spawnCalls[0]!.args;
+    assert.ok(crossArgs.includes("--fork"));
+    assert.equal(crossArgs.includes("--session-id"), false);
+    assert.deepEqual(crossArgs.slice(-4), [
+      "--model",
+      "openai/gpt-6.1-sol",
+      "--thinking",
+      "high",
+    ]);
+    assert.equal(
+      crossProvider.spawnCalls[0]!.options.env.PI_SUBAGENT_FORK_CHILD,
+      "1",
+    );
+    assert.equal(
+      crossProvider.spawnCalls[0]!.options.env
+        .PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+      undefined,
+    );
+    assert.equal(
+      crossProvider.spawnCalls[0]!.options.env
+        .PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+      undefined,
+    );
+    assert.equal(readdirSync(sessionsDir).length, sessionsAfterSameModel);
+    crossProvider.procs[0]!.proc.emit("exit", 0, null);
+
+    __test.resetState();
+    const otherModelSameProvider = createBridgeForkHarness({
+      agentDir,
+      cwd,
+      parentSessionId,
+    });
+    await otherModelSameProvider.spawnTool.execute(
+      "call-other-model",
+      {
+        agent: "fork",
+        task: "same provider other model",
+        model: "claude-bridge/claude-sonnet-5-6",
+      },
+      undefined,
+      undefined,
+      otherModelSameProvider.ctx,
+    );
+    const otherArgs = otherModelSameProvider.spawnCalls[0]!.args;
+    assert.equal(otherArgs.includes("--session-id"), false);
+    assert.equal(
+      otherModelSameProvider.spawnCalls[0]!.options.env
+        .PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+      undefined,
+    );
+    assert.equal(
+      otherModelSameProvider.spawnCalls[0]!.options.env
+        .PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+      undefined,
+    );
+    assert.equal(readdirSync(sessionsDir).length, sessionsAfterSameModel);
+    otherModelSameProvider.procs[0]!.proc.emit("exit", 0, null);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
   }
 });

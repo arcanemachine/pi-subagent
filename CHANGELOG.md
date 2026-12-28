@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Allow the built-in `fork` agent to run on another model or thinking level per spawn: `/subagent spawn:fork [model:<pattern>] [thinking:<level>]` and `subagent_spawn` accept `thinking_level` plus a `model` pattern in Pi's `--model` syntax (including a `:<thinking>` suffix). Overrides apply only to `fork`, are resolved by the child Pi process, and are discouraged in Pi's guidance without a good reason. Cross-model forks skip the parent's prompt-cache and session-affinity reuse; same-model forks keep it.
+- `/subagent spawn:<agent>` now reads a leading `model:` or `thinking:` as an option for every agent type, so a task cannot start with either; non-`fork` agents reject them.
+
 ## 1.13.0 - 2026-12-27
 
 - Add `maxIdleSubagents` (default `3`, `0` keeps none) to bound idle reusable sub-agents by closing the least recently used idle agents after their completion is delivered while retaining their results in fleet history.

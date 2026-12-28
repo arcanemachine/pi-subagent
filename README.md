@@ -50,10 +50,11 @@ The default sub-agent uses the model and thinking level active in the current Pi
 
 The default type is available only when no custom agent types are configured. Once you add custom types, use their names instead.
 
-A built-in `fork` type is also available by default. It starts from the current session's active branch and inherits the current model and thinking level:
+A built-in `fork` type is also available by default. It starts from the current session's active branch and inherits the current model and thinking level. It can optionally run on another model or thinking level for that spawn:
 
 ```text
 /subagent spawn:fork Review these changes and report any problems
+/subagent spawn:fork model:provider/model thinking:high Review these changes
 ```
 
 Unlike `default`, `fork` remains available alongside custom agent types. Set `allowForkSubagent` to `false` to hide and disable it.
@@ -87,16 +88,16 @@ You can also ask Pi to delegate work naturally, for example:
 
 ## Commands
 
-| Command                                              | Action                                   |
-| ---------------------------------------------------- | ---------------------------------------- |
-| `/subagent`                                          | Open the live sub-agent fleet            |
-| `/subagent fleet`                                    | Open the same fleet window               |
-| `/subagent spawn:<agent> [timeout:<seconds>] <task>` | Start a configured or built-in sub-agent |
-| `/subagent steer <id\|all> <guidance>`               | Redirect one or every running sub-agent  |
-| `/subagent kill <id>`                                | Stop one running sub-agent               |
-| `/subagent killall`                                  | Stop every running sub-agent             |
+| Command                                                                                   | Action                                   |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `/subagent`                                                                               | Open the live sub-agent fleet            |
+| `/subagent fleet`                                                                         | Open the same fleet window               |
+| `/subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>` | Start a configured or built-in sub-agent |
+| `/subagent steer <id\|all> <guidance>`                                                    | Redirect one or every running sub-agent  |
+| `/subagent kill <id>`                                                                     | Stop one running sub-agent               |
+| `/subagent killall`                                                                       | Stop every running sub-agent             |
 
-Agent names are exact configuration keys. `fork` is reserved for the built-in current-session fork type and cannot be configured under `agents`. A spawn request cannot override the configured model or session fork.
+Agent names are exact configuration keys. `fork` is reserved for the built-in current-session fork type and cannot be configured under `agents`. A spawn request cannot override a configured agent's model or session fork; `model` and `thinking` (`model` and `thinking_level` in `subagent_spawn`) are accepted only for `fork`.
 
 ## Live fleet
 
@@ -161,7 +162,9 @@ Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`
 
 The built-in `fork` agent type starts the child from the current session's active branch and inherits the session's model and thinking level. It is enabled by default; set `allowForkSubagent` to `false` to hide and disable it. The current session must be persisted to disk; ephemeral `--no-session` sessions, and sessions not yet persisted, cannot be forked.
 
-To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a current-session fork starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response and cannot spawn or manage sub-agents or use subagent tools.
+To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a fork on the parent's current model starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response and cannot spawn or manage sub-agents or use subagent tools.
+
+`fork` accepts optional per-spawn model and thinking-level overrides in both the command (`model:<pattern>`, `thinking:<level>`) and `subagent_spawn` (`model`, `thinking_level`). The model pattern uses Pi's `--model` syntax and is resolved by the child Pi process, including the optional `:<thinking>` suffix (an explicit `thinking`/`thinking_level` wins over the suffix). When neither is given, the fork inherits the parent's current model and thinking level; Pi is told to keep it that way unless there is a good reason, such as you asking. A fork on another model cannot reuse the parent's prompt cache or session-affinity setup, and its history must fit the new model's context window; a thinking-level-only change keeps the same-model cache setup.
 
 Forks are one-shot by default. `subagent_spawn` may pass `reusable: true` to keep a fork alive as `idle` for direct follow-ups. Follow-ups run in the same child session, so they extend the cached prefix instead of forking the parent again; the fork does not see parent messages added after it was spawned.
 

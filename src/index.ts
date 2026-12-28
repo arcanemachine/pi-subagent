@@ -223,6 +223,11 @@ type SubagentProfile = {
   excludeTools?: string[];
 };
 
+type ForkOverride = {
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+};
+
 type PiSubagentSettings = {
   agents?: Record<string, SubagentProfile>;
   maxActiveSubagents?: number;
@@ -257,7 +262,15 @@ const AGENT_PROFILE_KEYS = new Set([
 
 const BUILT_IN_FORK_AGENT_NAME = "fork";
 const FORK_AGENT_WHEN_TO_USE =
-  "Forks the current session and inherits its model and thinking level";
+  "Forks the current session; inherits the current model and thinking level unless overridden";
+const FORK_OVERRIDE_UNSUPPORTED_MESSAGE =
+  "Model and thinking level overrides are only supported for the `fork` agent.";
+const INVALID_MODEL_MESSAGE =
+  "Invalid model. Provide a non-empty model pattern.";
+const INVALID_THINKING_LEVEL_MESSAGE =
+  "Invalid thinking_level. Use one of: off, minimal, low, medium, high, xhigh, max.";
+const SPAWN_USAGE =
+  "Usage: /subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>";
 
 const STALE_RUNNING_MS = 60_000;
 const EXTRA_SUBAGENT_INSTRUCTIONS =
@@ -457,6 +470,74 @@ function resolveThinkingLevel(
   return profile.thinkingLevel ?? parentThinkingLevel;
 }
 
+function splitThinkingSuffix(model: string): {
+  model: string;
+  thinkingLevel?: ThinkingLevel;
+} {
+  const trimmed = model.trim();
+  const colonIndex = trimmed.lastIndexOf(":");
+  if (colonIndex <= 0) return { model: trimmed };
+  const thinkingLevel = normalizeThinkingLevel(trimmed.slice(colonIndex + 1));
+  if (!thinkingLevel) return { model: trimmed };
+  const base = trimmed.slice(0, colonIndex).trim();
+  if (!base) return { model: trimmed };
+  return { model: base, thinkingLevel };
+}
+
+type SpawnCommandOptionsResult =
+  | {
+      ok: true;
+      options: ForkOverride & { timeoutSeconds?: number };
+      taskText: string;
+    }
+  | { ok: false; error: string };
+
+function parseSpawnCommandOptions(input: string): SpawnCommandOptionsResult {
+  const options: ForkOverride & { timeoutSeconds?: number } = {};
+  const seen = new Set<string>();
+  let rest = input.trim();
+  while (rest) {
+    const match = rest.match(
+      /^(model|thinking|timeout):(\S*)(?:\s+([\s\S]+))?$/i,
+    );
+    if (!match) break;
+    const key = match[1]!.toLowerCase();
+    const rawValue = match[2] ?? "";
+    const remainder = (match[3] ?? "").trim();
+    // A bare `timeout:` is task text, not an option.
+    if (key === "timeout" && !rawValue) break;
+    if (seen.has(key)) {
+      return { ok: false, error: `Duplicate ${key} option.` };
+    }
+    seen.add(key);
+    if (key === "model") {
+      const model = rawValue.trim();
+      if (!model) return { ok: false, error: INVALID_MODEL_MESSAGE };
+      options.model = model;
+    } else if (key === "thinking") {
+      const thinkingLevel = normalizeThinkingLevel(rawValue);
+      if (!thinkingLevel) {
+        return { ok: false, error: INVALID_THINKING_LEVEL_MESSAGE };
+      }
+      options.thinkingLevel = thinkingLevel;
+    } else {
+      const parsedTimeout = normalizeManualTimeoutSeconds(Number(rawValue));
+      if (!parsedTimeout) {
+        return {
+          ok: false,
+          error: `Invalid timeout '${rawValue}'. Use a positive integer in seconds.`,
+        };
+      }
+      options.timeoutSeconds = parsedTimeout;
+    }
+    rest = remainder;
+  }
+  if (!rest) {
+    return { ok: false, error: SPAWN_USAGE };
+  }
+  return { ok: true, options, taskText: rest };
+}
+
 function buildSubAgentArgs(
   model: string,
   thinkingLevel: ThinkingLevel,
@@ -651,6 +732,7 @@ type ResolvedSubagentProfile = {
   profile: SubagentProfile & { model: string };
   defaultSubagent: boolean;
   forkCurrent: boolean;
+  forkSameModel: boolean;
 };
 
 function getCurrentModelReference(
@@ -663,6 +745,7 @@ function getCurrentModelReference(
 function resolveSubagentProfile(
   agentName: string,
   ctx: ExtensionContext | null | undefined,
+  forkOverride: ForkOverride = {},
 ): ResolvedSubagentProfile {
   const normalizedAgentName = agentName.trim();
   if (!normalizedAgentName) {
@@ -680,17 +763,38 @@ function resolveSubagentProfile(
           "Set `pi-subagent.allowForkSubagent` to true to enable it.",
       );
     }
-    const model = getCurrentModelReference(ctx);
+    const parentModel = getCurrentModelReference(ctx);
+    const overrideModel = forkOverride.model?.trim();
+    if (forkOverride.model !== undefined && !overrideModel) {
+      throw new Error(INVALID_MODEL_MESSAGE);
+    }
+    const splitModel = overrideModel
+      ? splitThinkingSuffix(overrideModel)
+      : undefined;
+    const model = splitModel?.model ?? parentModel;
     if (!model) {
       throw new Error(
         "The built-in `fork` sub-agent needs an active model. Select a model before spawning.",
       );
     }
+    const thinkingLevel =
+      forkOverride.thinkingLevel ?? splitModel?.thinkingLevel;
     return {
-      profile: { model, whenToUse: FORK_AGENT_WHEN_TO_USE },
+      profile: {
+        model,
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        whenToUse: FORK_AGENT_WHEN_TO_USE,
+      },
       defaultSubagent: false,
       forkCurrent: true,
+      forkSameModel: model === parentModel,
     };
+  }
+  if (
+    forkOverride.model !== undefined ||
+    forkOverride.thinkingLevel !== undefined
+  ) {
+    throw new Error(FORK_OVERRIDE_UNSUPPORTED_MESSAGE);
   }
   const profile = configuredAgents[normalizedAgentName];
   if (profile) {
@@ -699,6 +803,7 @@ function resolveSubagentProfile(
         profile: { ...profile, model: profile.model },
         defaultSubagent: false,
         forkCurrent: false,
+        forkSameModel: false,
       };
     }
     const model = getCurrentModelReference(ctx);
@@ -711,6 +816,7 @@ function resolveSubagentProfile(
       profile: { ...profile, model },
       defaultSubagent: false,
       forkCurrent: false,
+      forkSameModel: false,
     };
   }
 
@@ -725,6 +831,7 @@ function resolveSubagentProfile(
       profile: { model },
       defaultSubagent: true,
       forkCurrent: false,
+      forkSameModel: false,
     };
   }
 
@@ -1760,11 +1867,12 @@ function prepareProfileFork(
   profile: SubagentProfile,
   ctx: ExtensionContext,
   forkCurrent = false,
+  forkSameModel = false,
 ): PreparedProfileFork {
   if (forkCurrent) {
     const prepared = prepareCurrentSessionForkSource(
       ctx,
-      isClaudeBridgeModel(profile.model),
+      forkSameModel && isClaudeBridgeModel(profile.model),
     );
     return {
       fork: prepared.path,
@@ -1800,6 +1908,7 @@ function spawnSubAgent(
   showDefaultSubagentFooter = false,
   forkCleanup?: () => void,
   forkCurrent = false,
+  forkSameModel = false,
   forkParentSessionId?: string,
   reusable = false,
   tools?: string[],
@@ -1812,8 +1921,9 @@ function spawnSubAgent(
   const agentReusable = reusable && (forkCurrent || !fork);
   const completesByResponse =
     forkCurrent && !isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
+  const preservesForkIdentity = forkCurrent && forkSameModel;
   const seededBridgeState =
-    forkCurrent && forkParentSessionId && isClaudeBridgeModel(model)
+    preservesForkIdentity && forkParentSessionId && isClaudeBridgeModel(model)
       ? seedClaudeBridgeForkState(forkParentSessionId)
       : undefined;
 
@@ -1838,12 +1948,12 @@ function spawnSubAgent(
     // Preserve the parent's child/recursion flags so the forked child registers
     // exactly the same extension tools and keeps the cached prompt prefix.
     childEnv.PI_SUBAGENT_FORK_CHILD = "1";
-    if (forkParentSessionId) {
+    if (preservesForkIdentity && forkParentSessionId) {
       childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID = forkParentSessionId;
     } else {
       delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
     }
-    if (forkSystemPromptFile) {
+    if (preservesForkIdentity && forkSystemPromptFile) {
       childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE = forkSystemPromptFile;
     } else {
       delete childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
@@ -3340,29 +3450,24 @@ export default function (pi: ExtensionAPI) {
         const agentType = subcommand.slice("spawn:".length).trim();
 
         if (!agentType || !subArgs) {
-          ctx.ui.notify(
-            "Usage: /subagent spawn:<agent> [timeout:<seconds>] <task>",
-            "error",
-          );
+          ctx.ui.notify(SPAWN_USAGE, "error");
           return;
         }
 
-        let taskText = subArgs;
-        let manualTimeoutSeconds: number | undefined;
-        const timeoutMatch = subArgs.match(/^timeout:(\S+)\s+([\s\S]+)$/i);
-        if (timeoutMatch) {
-          const parsedTimeout = normalizeManualTimeoutSeconds(
-            Number(timeoutMatch[1]),
-          );
-          if (!parsedTimeout) {
-            ctx.ui.notify(
-              `Invalid timeout '${timeoutMatch[1]}'. Use a positive integer in seconds.`,
-              "error",
-            );
-            return;
-          }
-          manualTimeoutSeconds = parsedTimeout;
-          taskText = timeoutMatch[2];
+        const parsedOptions = parseSpawnCommandOptions(subArgs);
+        if (!parsedOptions.ok) {
+          ctx.ui.notify(parsedOptions.error, "error");
+          return;
+        }
+        const { options: spawnOptions, taskText } = parsedOptions;
+        const manualTimeoutSeconds = spawnOptions.timeoutSeconds;
+        if (
+          (spawnOptions.model !== undefined ||
+            spawnOptions.thinkingLevel !== undefined) &&
+          agentType !== BUILT_IN_FORK_AGENT_NAME
+        ) {
+          ctx.ui.notify(FORK_OVERRIDE_UNSUPPORTED_MESSAGE, "error");
+          return;
         }
 
         try {
@@ -3372,7 +3477,14 @@ export default function (pi: ExtensionAPI) {
             return;
           }
 
-          const resolved = resolveSubagentProfile(agentType, ctx);
+          const resolved = resolveSubagentProfile(agentType, ctx, {
+            ...(spawnOptions.model !== undefined
+              ? { model: spawnOptions.model }
+              : {}),
+            ...(spawnOptions.thinkingLevel !== undefined
+              ? { thinkingLevel: spawnOptions.thinkingLevel }
+              : {}),
+          });
           const profile = resolved.profile;
           const thinkingLevel = resolveThinkingLevel(
             profile,
@@ -3382,6 +3494,7 @@ export default function (pi: ExtensionAPI) {
             profile,
             ctx,
             resolved.forkCurrent,
+            resolved.forkSameModel,
           );
           const agent = spawnSubAgent(
             taskText,
@@ -3396,6 +3509,7 @@ export default function (pi: ExtensionAPI) {
             resolved.defaultSubagent && !hideDefaultSubagentFooter,
             preparedFork.cleanup,
             preparedFork.forkCurrent,
+            resolved.forkSameModel,
             preparedFork.parentSessionId,
             profile.reusable === true,
             profile.tools,
@@ -3526,10 +3640,7 @@ export default function (pi: ExtensionAPI) {
           break;
 
         default:
-          ctx.ui.notify(
-            "Usage: /subagent spawn:<agent> [timeout:<seconds>] <task> | fleet|steer|kill|killall",
-            "error",
-          );
+          ctx.ui.notify(`${SPAWN_USAGE} | fleet|steer|kill|killall`, "error");
       }
     },
   });
@@ -3544,6 +3655,7 @@ export default function (pi: ExtensionAPI) {
       "Before the first spawn in a project or session, call `subagent_list_types` to establish the available types. Reuse that result unless the configuration or project context may have changed.",
       "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
       "Set `reusable: true` on `subagent_spawn` only when the selected type lists `reusable: optional` and an immediate direct follow-up is likely; otherwise omit it.",
+      "Keep `fork` on the current model and thinking level (reuses the prompt cache) unless there is a good reason, e.g. the user asks.",
     ],
     parameters: {
       type: "object",
@@ -3568,6 +3680,16 @@ export default function (pi: ExtensionAPI) {
           description:
             "Set true only when the agent type lists `reusable: optional` and a direct follow-up is expected; configured values take precedence.",
         },
+        model: {
+          type: "string",
+          description:
+            "Only for `fork`: model pattern in Pi's `--model` syntax used instead of the current model.",
+        },
+        thinking_level: {
+          type: "string",
+          description:
+            "Only for `fork`: thinking level (off, minimal, low, medium, high, xhigh, max) used instead of the current level.",
+        },
       },
       required: ["task", "agent"],
     } as any,
@@ -3578,6 +3700,8 @@ export default function (pi: ExtensionAPI) {
         agent: string;
         timeout_seconds?: number;
         reusable?: boolean;
+        model?: string;
+        thinking_level?: string;
       },
       signal,
       onUpdate,
@@ -3638,7 +3762,51 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      const resolved = resolveSubagentProfile(params.agent, ctx);
+      if (
+        (params.model !== undefined || params.thinking_level !== undefined) &&
+        params.agent.trim() !== BUILT_IN_FORK_AGENT_NAME
+      ) {
+        return {
+          content: [{ type: "text", text: FORK_OVERRIDE_UNSUPPORTED_MESSAGE }],
+          isError: true,
+          details: {
+            rejected: true,
+            reason: "fork_override_unsupported",
+          },
+        };
+      }
+
+      const forkOverride: ForkOverride = {};
+      if (params.model !== undefined) {
+        if (typeof params.model !== "string" || !params.model.trim()) {
+          return {
+            content: [{ type: "text", text: INVALID_MODEL_MESSAGE }],
+            isError: true,
+            details: {
+              rejected: true,
+              reason: "invalid_model",
+            },
+          };
+        }
+        forkOverride.model = params.model.trim();
+      }
+      if (params.thinking_level !== undefined) {
+        const thinkingLevel = normalizeThinkingLevel(params.thinking_level);
+        if (!thinkingLevel) {
+          return {
+            content: [{ type: "text", text: INVALID_THINKING_LEVEL_MESSAGE }],
+            isError: true,
+            details: {
+              rejected: true,
+              reason: "invalid_thinking_level",
+              thinkingLevel: params.thinking_level,
+            },
+          };
+        }
+        forkOverride.thinkingLevel = thinkingLevel;
+      }
+
+      const resolved = resolveSubagentProfile(params.agent, ctx, forkOverride);
       const profile = resolved.profile;
       const thinkingLevel = resolveThinkingLevel(
         profile,
@@ -3648,6 +3816,7 @@ export default function (pi: ExtensionAPI) {
         profile,
         ctx,
         resolved.forkCurrent,
+        resolved.forkSameModel,
       );
       const agent = spawnSubAgent(
         params.task,
@@ -3662,6 +3831,7 @@ export default function (pi: ExtensionAPI) {
         resolved.defaultSubagent && !hideDefaultSubagentFooter,
         preparedFork.cleanup,
         preparedFork.forkCurrent,
+        resolved.forkSameModel,
         preparedFork.parentSessionId,
         resolveSpawnReusable(profile, params.reusable),
         profile.tools,

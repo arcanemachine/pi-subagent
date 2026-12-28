@@ -29,7 +29,7 @@ Match existing commits:
 ## Critical Implementation Notes
 
 - Sub-agents run via `pi --mode rpc` with `--no-session` or `--fork`
-- Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key`, and block `subagent_*` calls except `subagent_complete` without changing the tool set
+- Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key` (only when the fork runs on the parent's model), and block `subagent_*` calls except `subagent_complete` without changing the tool set
 - Fork prompts frame the child as the same assistant forked into a parallel branch; inherited history is background context only, not the assignment
 - Reusable agents (`reusable: true`, or explicit runtime opt-in for profiles with unset `reusable` and the built-in `fork`; never string-`fork` profiles; configured `reusable: false` forbids opt-in) stay alive in `idle` after successful completion; `PI_SUBAGENT_KEEP_ALIVE=1` makes `subagent_complete` skip `ctx.shutdown()`, idle agents are excluded from `maxActiveSubagents` and limited by `maxIdleSubagents` (least recently used closed first), and continuation sends a follow-up prompt over the same RPC process
 - Per-agent `tools`/`excludeTools` map to Pi `--tools`/`--exclude-tools` CLI flags; built-in `fork` never applies them so the parent tool set and cache prefix stay intact
