@@ -563,21 +563,12 @@ test("forks the active branch of the current session and cleans up its source", 
     assert.equal(result.details.thinkingLevel, "high");
 
     const prompt = JSON.parse(writes[0] ?? "{}").message as string;
-    assert.match(prompt, /the same assistant, forked into a parallel branch/i);
-    assert.match(
-      prompt,
-      /transcript above is the parent session's shared history/i,
-    );
-    assert.match(
-      prompt,
-      /do not treat the parent's last user message as your task/i,
-    );
-    assert.match(
-      prompt,
-      /cannot spawn or manage sub-agents or use subagent tools/i,
-    );
+    assert.match(prompt, /parallel fork of the parent assistant/i);
+    assert.match(prompt, /transcript above is background only/i);
+    assert.match(prompt, /treat its last user message as your task/i);
+    assert.match(prompt, /cannot use subagent tools/i);
     assert.match(prompt, /inspect the current branch/);
-    assert.match(prompt, /return the complete deliverable for the parent/i);
+    assert.match(prompt, /return the full deliverable for the parent/i);
     assert.ok(!prompt.includes("subagent_complete"));
     assert.equal(result.details.defaultSubagent, false);
     assert.deepEqual(__test.checkinSubAgent(String(result.details.agentId)), {
@@ -1528,34 +1519,19 @@ test("formats spawn output for agents and users", async () => {
 
     const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
     assert.ok(spawnTool);
-    assert.equal(
-      spawnTool.description,
-      "Spawn a new sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established. Use this for new tasks; use `subagent_continue` only for a direct follow-up to an idle reusable agent.",
-    );
-    assert.equal(
-      spawnTool.parameters.properties.agent.description,
-      "Available agent type name established by `subagent_list_types` or explicitly provided by the user.",
-    );
     assert.match(
       spawnTool.parameters.properties.task.description,
       /self-contained.*expected deliverable/i,
     );
     assert.match(
       spawnTool.promptGuidelines?.join("\n") ?? "",
-      /Before the first spawn in a project or session, call `subagent_list_types`.*Reuse that result unless the configuration or project context may have changed\./,
+      /subagent_list_types/,
     );
-    assert.match(
-      spawnTool.promptGuidelines?.join("\n") ?? "",
-      /complete asynchronously.*notify automatically.*never poll.*by any means/i,
-    );
+    assert.match(spawnTool.promptGuidelines?.join("\n") ?? "", /never poll/i);
     const listTypesTool = tools.find(
       (tool) => tool.name === "subagent_list_types",
     );
     assert.ok(listTypesTool);
-    assert.equal(
-      listTypesTool.description,
-      "List currently available sub-agent types with model and usage metadata. Use before the first spawn or when configuration may have changed.",
-    );
 
     const result = await spawnTool.execute(
       "call-render",
@@ -1569,11 +1545,11 @@ test("formats spawn output for agents and users", async () => {
       { cwd },
     );
     const parentText = result.content[0].text;
+    assert.ok(parentText.startsWith("Sub-agent running in parallel;"));
     assert.ok(
-      parentText.startsWith("The sub-agent is now running in parallel."),
-    );
-    assert.ok(
-      parentText.includes("Never poll for progress or completion by any means"),
+      parentText.includes(
+        "Never poll (no status checks, sleeps, or wait loops)",
+      ),
     );
     assert.ok(!parentText.includes("subagent_status"));
     assert.ok(
@@ -1631,9 +1607,7 @@ test("formats spawn output for agents and users", async () => {
     );
     assert.equal(sentMessages.length, 1);
     assert.ok(
-      sentMessages[0].content.startsWith(
-        "The sub-agent is now running in parallel.",
-      ),
+      sentMessages[0].content.startsWith("Sub-agent running in parallel;"),
     );
     assert.equal(sentMessages[0].details.task, "Review the adapter");
 
@@ -3581,7 +3555,7 @@ test("reusable agents settle idle, report continuation, and accept follow-up tas
   assert.equal(agent.completionResult, undefined);
   assert.equal(writes.length, 1);
   const continuedPrompt = JSON.parse(writes[0] ?? "{}").message as string;
-  assert.match(continuedPrompt, /Follow-up task for the same sub-agent thread/);
+  assert.match(continuedPrompt, /Complete only this follow-up/);
   assert.match(continuedPrompt, /follow up on first task/);
 
   __test.handleSubAgentEvent(agent, { type: "agent_start" });

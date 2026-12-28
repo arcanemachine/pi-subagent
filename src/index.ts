@@ -208,7 +208,7 @@ const MAX_RECENT_FLEET_AGENTS = 20;
 const PROCESS_SHUTDOWN_GRACE_MS = 2000;
 const TIMEOUT_WRAP_UP_WARNING_SECONDS = 60;
 const CHECKIN_PROMPT =
-  "Parent check-in: send a brief progress report now using subagent_report. Do not treat this as a new task or stop your current work; continue the original task after reporting. If you have already submitted your final result, do nothing further and do not call subagent_complete again.";
+  "Parent check-in: send a brief progress report via subagent_report, then continue your original task. If you already submitted your final result, do nothing.";
 let timeoutEscalationDelayMs = 30000;
 let maxIdleSubagents = DEFAULT_MAX_IDLE_SUBAGENTS;
 
@@ -262,7 +262,7 @@ const AGENT_PROFILE_KEYS = new Set([
 
 const BUILT_IN_FORK_AGENT_NAME = "fork";
 const FORK_AGENT_WHEN_TO_USE =
-  "Forks the current session; inherits the current model and thinking level unless overridden";
+  "Forks current session (inherits model/thinking unless overridden)";
 const FORK_OVERRIDE_UNSUPPORTED_MESSAGE =
   "Model and thinking level overrides are only supported for the `fork` agent.";
 const INVALID_MODEL_MESSAGE =
@@ -273,30 +273,26 @@ const SPAWN_USAGE =
   "Usage: /subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>";
 
 const STALE_RUNNING_MS = 60_000;
-const EXTRA_SUBAGENT_INSTRUCTIONS =
-  "Ensure that your work stays scoped to the assigned task.";
+const SUBAGENT_NO_POLL_GUIDELINE =
+  "Sub-agents run async and notify on completion — never poll (no status checks, sleeps, or wait loops).";
 const SUBAGENT_PARENT_GUIDANCE =
-  "The sub-agent is now running in parallel. Its completion message will be delivered automatically as a new turn. Never poll for progress or completion by any means, including status checks, sleep commands, or wait loops. Continue with other work for the user, or end your turn.";
+  "Sub-agent running in parallel; completion arrives automatically as a new turn. Never poll (no status checks, sleeps, or wait loops). Continue other work or end your turn.";
 
 let spawnProcess: typeof spawn = spawn;
 
-const SUBAGENT_COMPLETION_INSTRUCTIONS = `Do the requested task only; do not expand scope. If the task is too large, complete the highest-value slice and clearly state what remains.
+const SUBAGENT_COMPLETION_INSTRUCTIONS = `Stay strictly in scope. If too large, finish the highest-value slice and note what remains.
 
-When finished or blocked, call the \`subagent_complete\` tool with the complete deliverable for the parent in its \`result\` field. A successful call should be your final action. If the tool returns an error, correct the result and call it again. The result may use normal Markdown and should include evidence, changed files, commands, or open questions only when relevant. Do not include planning or process narration.
+When done or blocked, call \`subagent_complete\` with the full deliverable for the parent in \`result\` as your final action (retry if it errors). Include evidence, changed files, commands, or open questions only when relevant; skip process narration. If that tool is unavailable, return the deliverable as your final response.`;
+const FORKED_SUBAGENT_INTRO = `You are a parallel fork of the parent assistant. The transcript above is background only: do not continue or repeat its work, or treat its last user message as your task.
 
-If the completion tool is unavailable, return the complete deliverable as your final response instead.`;
-const FORKED_SUBAGENT_INTRO = `You are the parent assistant — the same assistant, forked into a parallel branch to handle a new assignment. The transcript above is the parent session's shared history and is background context only. Do not continue or repeat work already completed there, and do not treat the parent's last user message as your task.
+Complete only this assignment:`;
+const FORKED_SUBAGENT_GUIDANCE = `Honor applicable user constraints from the transcript. You cannot use subagent tools. Only call tools the assignment requires.`;
+const FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS = `Stay strictly in scope. If too large, finish the highest-value slice and note what remains.
 
-Complete only the new assignment below:`;
-const FORKED_SUBAGENT_GUIDANCE = `Follow user constraints from the transcript that still apply. You cannot spawn or manage sub-agents or use subagent tools. Do not call tools unless the assignment itself requires them.`;
-const FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS = `Do the requested task only; do not expand scope. If the task is too large, complete the highest-value slice and clearly state what remains.
-
-When finished or blocked, return the complete deliverable for the parent as your final response. The result may use normal Markdown and should include evidence, changed files, commands, or open questions only when relevant. Do not include planning or process narration.`;
-const CONTINUED_SUBAGENT_INTRO = `Follow-up task for the same sub-agent thread.
-
-Your earlier transcript is context from your previous work. Do not repeat completed work. Complete only the new follow-up assignment below:`;
-const CONTINUED_SUBAGENT_COMPLETION = `Follow earlier user constraints that still apply. When finished or blocked, call \`subagent_complete\` with the complete deliverable for the parent.`;
-const CONTINUED_FORK_SUBAGENT_COMPLETION = `Follow earlier user constraints that still apply. You still cannot spawn or manage sub-agents or use subagent tools. When finished or blocked, return the complete deliverable for the parent as your final response.`;
+When done or blocked, return the full deliverable for the parent as your final response. Include evidence, changed files, commands, or open questions only when relevant; skip process narration.`;
+const CONTINUED_SUBAGENT_INTRO = `Complete only this follow-up (your prior transcript is context; do not repeat finished work):`;
+const CONTINUED_SUBAGENT_COMPLETION = `Honor applicable user constraints. When done or blocked, call \`subagent_complete\` with the full deliverable for the parent.`;
+const CONTINUED_FORK_SUBAGENT_COMPLETION = `Honor applicable user constraints (subagent tools remain unavailable). When done or blocked, return the full deliverable for the parent as your final response.`;
 const FORK_SESSION_AFFINITY_HEADERS = new Set([
   "x-opencode-session",
   "x-session-affinity",
@@ -900,7 +896,7 @@ function getTaskTitle(task: string, maxLength = 80): string {
 }
 
 function formatSubagentPrompt(task: string, extraContext?: string): string {
-  return `${EXTRA_SUBAGENT_INSTRUCTIONS}\n\n${formatTaskWithContext(task, extraContext)}\n\n${SUBAGENT_COMPLETION_INSTRUCTIONS}`;
+  return `${formatTaskWithContext(task, extraContext)}\n\n${SUBAGENT_COMPLETION_INSTRUCTIONS}`;
 }
 
 function formatForkSubagentPrompt(task: string, extraContext?: string): string {
@@ -3151,15 +3147,13 @@ export default function (pi: ExtensionAPI) {
       name: "subagent_complete",
       label: "Complete Sub-Agent Task",
       description:
-        "Submit the complete final deliverable to the parent and finish this child sub-agent. " +
-        "Call this when the task is complete or blocked. If it returns an error, correct the result and retry.",
+        "Submit final deliverable to parent and exit (call when done or blocked; retry on error).",
       parameters: {
         type: "object",
         properties: {
           result: {
             type: "string",
-            description:
-              "Complete answer or deliverable for the parent, using Markdown when useful",
+            description: "Complete deliverable (Markdown OK)",
           },
         },
         required: ["result"],
@@ -3200,14 +3194,13 @@ export default function (pi: ExtensionAPI) {
       name: "subagent_report",
       label: "Report Sub-Agent Progress",
       description:
-        "Send a brief progress report to the parent. Use only when the parent requested a check-in; after reporting, continue the original task.",
+        "Send a brief progress report to parent (only when checked in on; keep working afterward).",
       parameters: {
         type: "object",
         properties: {
           result: {
             type: "string",
-            description:
-              "Brief progress report: what is done, what remains, and any blockers",
+            description: "Done, remaining, and blockers",
           },
         },
         required: ["result"],
@@ -3650,45 +3643,39 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_spawn",
     label: "Spawn Sub-Agent",
     description:
-      "Spawn a new sub-agent type to work in parallel. Do not assume any particular type exists; use `subagent_list_types` when availability has not been established. Use this for new tasks; use `subagent_continue` only for a direct follow-up to an idle reusable agent.",
+      "Spawn a parallel sub-agent for a new task (discover types via subagent_list_types first).",
     promptGuidelines: [
-      "Before the first spawn in a project or session, call `subagent_list_types` to establish the available types. Reuse that result unless the configuration or project context may have changed.",
-      "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
-      "Set `reusable: true` on `subagent_spawn` only when the selected type lists `reusable: optional` and an immediate direct follow-up is likely; otherwise omit it.",
-      "Keep `fork` on the current model and thinking level (reuses the prompt cache) unless there is a good reason, e.g. the user asks.",
+      "Call `subagent_list_types` once before first spawn (reuse unless config changed). Keep `fork` on current model/thinking (prompt cache) unless asked or needed.",
+      SUBAGENT_NO_POLL_GUIDELINE,
     ],
     parameters: {
       type: "object",
       properties: {
         task: {
           type: "string",
-          description:
-            "Self-contained, specific assignment stating the expected deliverable.",
+          description: "Self-contained assignment and expected deliverable",
         },
         agent: {
           type: "string",
-          description:
-            "Available agent type name established by `subagent_list_types` or explicitly provided by the user.",
+          description: "Agent type from `subagent_list_types` or user",
         },
         timeout_seconds: {
           type: "number",
-          description:
-            "Soft time budget in seconds: the agent is asked to wrap up, not stopped.",
+          description: "Soft wrap-up budget in seconds (not a hard kill)",
         },
         reusable: {
           type: "boolean",
           description:
-            "Set true only when the agent type lists `reusable: optional` and a direct follow-up is expected; configured values take precedence.",
+            "True only if type is `reusable: optional` and direct follow-up is likely",
         },
         model: {
           type: "string",
-          description:
-            "Only for `fork`: model pattern in Pi's `--model` syntax used instead of the current model.",
+          description: "`fork` only: `--model` pattern override",
         },
         thinking_level: {
           type: "string",
           description:
-            "Only for `fork`: thinking level (off, minimal, low, medium, high, xhigh, max) used instead of the current level.",
+            "`fork` only: thinking level (off|minimal|low|medium|high|xhigh|max)",
         },
       },
       required: ["task", "agent"],
@@ -3877,22 +3864,18 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_continue",
     label: "Continue Sub-Agent",
     description:
-      "Continue an idle reusable sub-agent with a follow-up assignment. Use only when the new work directly extends that agent's existing task or context, such as continuing the same research or reviewing changes it made. For new or unrelated work, use subagent_spawn instead. Do not reuse an agent just because it is idle.",
-    promptGuidelines: [
-      "Use `subagent_continue` only for a direct follow-up to an idle reusable sub-agent; spawn a new sub-agent for new or unrelated work.",
-      "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
-    ],
+      "Send a direct follow-up task to an idle reusable sub-agent (same task/context only; use subagent_spawn for unrelated work).",
+    promptGuidelines: [SUBAGENT_NO_POLL_GUIDELINE],
     parameters: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "Idle reusable sub-agent ID",
+          description: "Idle reusable agent ID",
         },
         task: {
           type: "string",
-          description:
-            "Self-contained follow-up assignment stating the expected deliverable.",
+          description: "Self-contained follow-up and deliverable",
         },
       },
       required: ["agent_id", "task"],
@@ -3974,17 +3957,14 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "subagent_status",
     label: "Sub-Agent Status",
-    description:
-      "Get status for one sub-agent, or all when agent_id is omitted.",
-    promptGuidelines: [
-      "Sub-agents complete asynchronously and notify automatically; never poll for progress or completion by any means, including status checks, sleep commands, or wait loops.",
-    ],
+    description: "Get status of one sub-agent, or all if agent_id omitted.",
+    promptGuidelines: [SUBAGENT_NO_POLL_GUIDELINE],
     parameters: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "Sub-agent ID; omit for all",
+          description: "Agent ID (omit for all)",
         },
       },
       required: [],
@@ -4060,17 +4040,17 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_steer",
     label: "Steer Sub-Agent",
     description:
-      "Guide one running sub-agent, or use `all`; prefer steering over replacing an agent still making progress.",
+      "Guide a running sub-agent or `all`; prefer steering over replacing one making progress.",
     parameters: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "Sub-agent ID, or `all`",
+          description: "Agent ID or `all`",
         },
         text: {
           type: "string",
-          description: "Guidance to send",
+          description: "Guidance",
         },
       },
       required: ["agent_id", "text"],
@@ -4174,16 +4154,13 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_checkin",
     label: "Check In With Sub-Agent",
     description:
-      "Ask a running sub-agent for one brief progress report. The sub-agent continues working after reporting; use only when you need its own status update, not to poll.",
-    promptGuidelines: [
-      "Use `subagent_checkin` once when you need a running sub-agent's own brief progress report; reports arrive as messages and the sub-agent continues working.",
-    ],
+      "Request one brief progress report from a running sub-agent (arrives async; agent keeps working; not for polling).",
     parameters: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "Running sub-agent ID",
+          description: "Running agent ID",
         },
       },
       required: ["agent_id"],
@@ -4239,13 +4216,13 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "subagent_kill",
     label: "Kill Sub-Agent",
-    description: "Kill a running sub-agent by ID.",
+    description: "Kill a running sub-agent.",
     parameters: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "Sub-agent ID",
+          description: "Agent ID",
         },
       },
       required: ["agent_id"],
@@ -4299,8 +4276,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "subagent_list_types",
     label: "List Sub-Agent Types",
-    description:
-      "List currently available sub-agent types with model and usage metadata. Use before the first spawn or when configuration may have changed.",
+    description: "List available sub-agent types, models, and usage notes.",
     parameters: {
       type: "object",
       properties: {},
