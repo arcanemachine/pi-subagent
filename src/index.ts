@@ -1769,6 +1769,24 @@ function assistantMessageHasToolCalls(message: unknown): boolean {
   );
 }
 
+/**
+ * The system prompt of the last finished run, set only while the session is idle.
+ * Pi drops prompt text that extensions add per run as soon as the run ends, so
+ * `getSystemPrompt()` then no longer returns what the provider cached.
+ */
+let lastRunPrompt:
+  | { sessionId: string; model: string; systemPrompt: string }
+  | undefined;
+
+function getForkSystemPrompt(ctx: ExtensionContext): string {
+  // A model switch changes the prompt, and the parent's cache no longer applies.
+  return lastRunPrompt &&
+    lastRunPrompt.sessionId === ctx.sessionManager.getSessionId() &&
+    lastRunPrompt.model === getCurrentModelReference(ctx)
+    ? lastRunPrompt.systemPrompt
+    : ctx.getSystemPrompt();
+}
+
 type PreparedForkSource = {
   path: string;
   parentSessionId: string;
@@ -1824,7 +1842,7 @@ function prepareCurrentSessionForkSource(
     let systemPromptFile: string | undefined;
     if (preserveSystemPrompt && typeof ctx.getSystemPrompt === "function") {
       try {
-        const systemPrompt = ctx.getSystemPrompt();
+        const systemPrompt = getForkSystemPrompt(ctx);
         if (typeof systemPrompt === "string" && systemPrompt.length > 0) {
           systemPromptFile = join(tempDir, "system-prompt.txt");
           writeFileSync(systemPromptFile, systemPrompt, { mode: 0o600 });
@@ -4350,6 +4368,20 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.on("agent_start", () => {
+    lastRunPrompt = undefined;
+  });
+  pi.on("agent_end", (_event, ctx) => {
+    const model = getCurrentModelReference(ctx);
+    lastRunPrompt = model
+      ? {
+          sessionId: ctx.sessionManager.getSessionId(),
+          model,
+          systemPrompt: ctx.getSystemPrompt(),
+        }
+      : undefined;
+  });
+
   // Preserve the fleet across extension reloads while surfacing queued
   // completion messages only after reload startup has finished.
   pi.on("resources_discover", async (event) => {
@@ -4369,6 +4401,7 @@ export default function (pi: ExtensionAPI) {
   // extension instance; other shutdown reasons discard or replace the session.
   pi.on("session_shutdown", async (event) => {
     currentCtx = null;
+    lastRunPrompt = undefined;
     if (event.reason === "reload") {
       persistedState.reloading = true;
       persistedState.sendCompletionMessage = null;
@@ -4462,6 +4495,7 @@ export default function (pi: ExtensionAPI) {
 
 export const __test = {
   resetState() {
+    lastRunPrompt = undefined;
     clearReloadWatchdog();
     clearReloadFlushTimer();
     for (const [, agent] of activeAgents) {

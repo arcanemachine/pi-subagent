@@ -5309,12 +5309,13 @@ function createBridgeForkHarness(options: {
   const tools = new Map<string, any>();
   const commands: Array<{ name: string; command: any }> = [];
   const notifications: Array<{ message: string; level: string }> = [];
+  const handlers = new Map<string, any>();
   extension({
     registerTool: (tool: any) => tools.set(tool.name, tool),
     registerCommand: (name: string, command: any) =>
       commands.push({ name, command }),
     registerMessageRenderer() {},
-    on() {},
+    on: (event: string, handler: any) => handlers.set(event, handler),
     sendMessage() {},
     getThinkingLevel: () => "high",
   } as any);
@@ -5395,6 +5396,7 @@ function createBridgeForkHarness(options: {
     parentSessionId,
     commands,
     notifications,
+    handlers,
   };
 }
 
@@ -6232,6 +6234,70 @@ test("fork cache identity is kept for same-model thinking overrides and skipped 
     );
     assert.equal(readdirSync(sessionsDir).length, sessionsAfterSameModel);
     otherModelSameProvider.procs[0]!.proc.emit("exit", 0, null);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("fork keeps the last run's system prompt while the parent is idle", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({});
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const harness = createBridgeForkHarness({ agentDir, cwd });
+    const command = harness.commands.find(
+      (entry) => entry.name === "subagent",
+    )!.command;
+    let systemPrompt = "Base prompt";
+    const ctx = { ...harness.ctx, getSystemPrompt: () => systemPrompt };
+    const forkPrompt = async (forkCtx: any = ctx) => {
+      await command.handler("spawn:fork inspect", forkCtx);
+      const { env } =
+        harness.spawnCalls[harness.spawnCalls.length - 1]!.options;
+      return readFileSync(env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE, "utf8");
+    };
+
+    // Before any run, only the base prompt is known.
+    assert.equal(await forkPrompt(), "Base prompt");
+
+    // Pi drops text that extensions added for the run once the run has ended.
+    systemPrompt = "Base prompt with run text";
+    await harness.handlers.get("agent_end")({}, ctx);
+    systemPrompt = "Base prompt";
+    assert.equal(await forkPrompt(), "Base prompt with run text");
+
+    // A switched model does not get the old model's prompt.
+    assert.equal(
+      await forkPrompt({
+        ...ctx,
+        model: { provider: "claude-bridge", id: "claude-sonnet-5-6" },
+      }),
+      "Base prompt",
+    );
+
+    // Nor does another session.
+    assert.equal(
+      await forkPrompt({
+        ...ctx,
+        sessionManager: {
+          ...ctx.sessionManager,
+          getSessionId: () => "another-session",
+        },
+      }),
+      "Base prompt",
+    );
+
+    // During the next run, Pi's current prompt is right again.
+    await harness.handlers.get("agent_start")({}, ctx);
+    systemPrompt = "Prompt of the next run";
+    assert.equal(await forkPrompt(), "Prompt of the next run");
   } finally {
     __test.resetState();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
