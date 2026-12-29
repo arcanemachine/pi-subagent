@@ -27,6 +27,11 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Fake children often never exit, so their fork files would be left behind.
+const testTmpDir = mkdtempSync(join(tmpdir(), "pi-subagent-test-"));
+process.env.TMPDIR = testTmpDir;
+process.on("exit", () => rmSync(testTmpDir, { recursive: true, force: true }));
+
 function createFakeChildProcess() {
   const proc = new EventEmitter() as ChildProcess & EventEmitter;
   (proc as any).stdout = new EventEmitter();
