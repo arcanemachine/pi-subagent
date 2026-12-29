@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.15.0 - 2026-12-29
+
+- Warn when a sub-agent's request re-bills 20k or more tokens that should have been cached, if Pi's `notices.cacheMisses` setting is on. For a same-model fork this includes its first request, compared with the parent's last one.
+
 ## 1.14.2 - 2026-12-29
 
 - Fix a `fork` started with `/subagent spawn:fork` while the parent is idle missing the parent's prompt cache on `claude-bridge`: it now gets the system prompt of the parent's last run, including text that extensions add per run.
