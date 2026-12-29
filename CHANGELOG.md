@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.14.2 - 2026-12-29
+
+- Fix a `fork` started with `/subagent spawn:fork` while the parent is idle missing the parent's prompt cache on `claude-bridge`: it now gets the system prompt of the parent's last run, including text that extensions add per run.
+
 ## 1.14.1 - 2026-12-28
 
 - Trim sub-agent tool descriptions, prompt guidelines, and internal completion, fork, continuation, and check-in prompts to reduce injected prompt size.
