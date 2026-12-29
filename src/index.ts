@@ -59,6 +59,13 @@ const THINKING_LEVELS = new Set<ThinkingLevel>([
   "max",
 ]);
 
+/** The last request whose prompt the next one should find in the cache. */
+type CacheBaseline = {
+  promptTokens: number;
+  timestamp: number;
+  reportsCache: boolean;
+};
+
 interface SubAgent {
   id: string;
   process: ChildProcess;
@@ -102,6 +109,8 @@ interface SubAgent {
   progressBuffer?: string;
   /** Total context tokens from the latest assistant `usage`, for monitoring sub-agent token use. */
   contextTokens?: number;
+  /** For a same-model fork, starts as the parent's last request. */
+  cacheBaseline?: CacheBaseline;
   lastActivity: number;
   receivedEvent: boolean;
   timeoutSeconds?: number;
@@ -1577,6 +1586,58 @@ function extractAssistantMessageText(message: unknown): string {
     .trim();
 }
 
+/** Pi's own cache miss notice uses the same minimum. */
+const CACHE_MISS_NOTICE_TOKENS = 20_000;
+
+function toCacheBaseline(message: unknown): CacheBaseline | undefined {
+  if (!isRecord(message) || !isRecord(message.usage)) return undefined;
+  const count = (value: unknown) => (typeof value === "number" ? value : 0);
+  const { usage } = message;
+  const cached = count(usage.cacheRead) + count(usage.cacheWrite);
+  const promptTokens = count(usage.input) + cached;
+  if (promptTokens <= 0) return undefined;
+  return {
+    promptTokens,
+    timestamp: count(message.timestamp) || Date.now(),
+    reportsCache: cached > 0,
+  };
+}
+
+/** Pi shows cache misses only in interactive sessions, so report the sub-agent's here. */
+function reportCacheMiss(
+  agent: SubAgent,
+  message: Record<string, unknown>,
+): void {
+  const previous = agent.cacheBaseline;
+  const current = toCacheBaseline(message);
+  if (!current) return;
+  current.reportsCache ||= previous?.reportsCache ?? false;
+  agent.cacheBaseline = current;
+  if (!previous || !current.reportsCache) return;
+
+  const { cacheRead } = message.usage as { cacheRead?: number };
+  const missed =
+    Math.min(previous.promptTokens, current.promptTokens) - (cacheRead ?? 0);
+  if (missed < CACHE_MISS_NOTICE_TOKENS) return;
+
+  const idleMinutes = Math.round(
+    (current.timestamp - previous.timestamp) / 60_000,
+  );
+  const text =
+    `Sub-agent ${agent.id} (${agent.agentType || "unknown"}) cache miss` +
+    `${idleMinutes >= 5 ? ` after ${idleMinutes}m idle` : ""}: ` +
+    `${Math.round(missed / 1000)}k tokens re-billed`;
+  recordActivity(agent, `⚠️ ${text}`);
+
+  const { notices } = readJsonFile(join(getAgentDir(), "settings.json"));
+  if (!isRecord(notices) || notices.cacheMisses !== true) return;
+  try {
+    currentCtx?.ui.notify(text, "warning");
+  } catch (error) {
+    if (!isStaleContextError(error)) throw error;
+  }
+}
+
 function handleSubAgentEvent(
   agent: SubAgent,
   event: Record<string, any>,
@@ -1584,6 +1645,12 @@ function handleSubAgentEvent(
   agent.receivedEvent = true;
   agent.bridgeStateFailureCleanup = undefined;
   agent.lastActivity = Date.now();
+
+  if (event.type === "compaction_end") {
+    // Compaction replaces the prompt, so the next request is new content.
+    agent.cacheBaseline = undefined;
+    return;
+  }
 
   if (event.type === "agent_start") {
     transitionAgentStatus(agent, "running", "started");
@@ -1627,6 +1694,7 @@ function handleSubAgentEvent(
     if (usage && typeof usage === "object") {
       const tokens = calculateContextTokens(usage as never);
       if (tokens > 0) agent.contextTokens = tokens;
+      reportCacheMiss(agent, event.message);
     }
     agent.currentResponsePreview = "";
     return;
@@ -1791,6 +1859,7 @@ type PreparedForkSource = {
   path: string;
   parentSessionId: string;
   systemPromptFile?: string;
+  cacheBaseline?: CacheBaseline;
   cleanup: () => void;
 };
 
@@ -1860,7 +1929,20 @@ function prepareCurrentSessionForkSource(
         rmSync(tempDir, { recursive: true, force: true });
       } catch {}
     };
-    return { path, parentSessionId, systemPromptFile, cleanup };
+    let cacheBaseline: CacheBaseline | undefined;
+    for (const entry of entries) {
+      if (entry.type === "compaction") cacheBaseline = undefined;
+      else if (entry.type === "message" && entry.message.role === "assistant") {
+        cacheBaseline = toCacheBaseline(entry.message) ?? cacheBaseline;
+      }
+    }
+    return {
+      path,
+      parentSessionId,
+      systemPromptFile,
+      cacheBaseline,
+      cleanup,
+    };
   } catch (error) {
     try {
       rmSync(tempDir, { recursive: true, force: true });
@@ -1874,6 +1956,7 @@ type PreparedProfileFork = {
   forkCurrent: boolean;
   parentSessionId?: string;
   systemPromptFile?: string;
+  cacheBaseline?: CacheBaseline;
   cleanup?: () => void;
 };
 
@@ -1893,6 +1976,7 @@ function prepareProfileFork(
       forkCurrent: true,
       parentSessionId: prepared.parentSessionId,
       systemPromptFile: prepared.systemPromptFile,
+      ...(forkSameModel ? { cacheBaseline: prepared.cacheBaseline } : {}),
       cleanup: prepared.cleanup,
     };
   }
@@ -3527,6 +3611,7 @@ export default function (pi: ExtensionAPI) {
             profile.excludeTools,
             preparedFork.systemPromptFile,
           );
+          agent.cacheBaseline = preparedFork.cacheBaseline;
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
 
           // Send a message to the conversation showing what was spawned
@@ -3843,6 +3928,7 @@ export default function (pi: ExtensionAPI) {
         profile.excludeTools,
         preparedFork.systemPromptFile,
       );
+      agent.cacheBaseline = preparedFork.cacheBaseline;
 
       return {
         content: [{ type: "text", text: formatSubagentSpawnMessage(agent) }],

@@ -6306,3 +6306,86 @@ test("fork keeps the last run's system prompt while the parent is idle", async (
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("reports sub-agent cache misses, starting from the parent's last request for a fork", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({ notices: { cacheMisses: true } });
+  const cwd = createProjectSettings({});
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const harness = createBridgeForkHarness({ agentDir, cwd });
+    const reply = (cacheRead: number, cacheWrite: number, timestamp = 1) => ({
+      role: "assistant",
+      content: [{ type: "text", text: "ok" }],
+      stopReason: "stop",
+      timestamp,
+      usage: { input: 0, output: 0, cacheRead, cacheWrite, totalTokens: 0 },
+    });
+    let branch: any[] = [{ type: "message", message: reply(300_000, 10_000) }];
+    const ctx = {
+      ...harness.ctx,
+      ui: { ...harness.ctx.ui, setStatus() {}, setWidget() {} },
+      sessionManager: {
+        ...harness.ctx.sessionManager,
+        getBranch: () => branch,
+      },
+    };
+    await harness.handlers.get("session_start")({ reason: "startup" }, ctx);
+    harness.notifications.length = 0;
+
+    const spawnFork = async (params = {}) => {
+      await harness.spawnTool.execute(
+        "call",
+        { agent: "fork", task: "inspect", ...params },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const { proc } = harness.procs[harness.procs.length - 1]!;
+      return (event: unknown) => {
+        proc.stdout!.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+        return harness.notifications.splice(0).map((entry) => entry.message);
+      };
+    };
+    const end = (...args: Parameters<typeof reply>) => ({
+      type: "message_end",
+      message: reply(...args),
+    });
+
+    const missed = await spawnFork();
+    assert.deepEqual(missed(end(14_000, 297_000)), [
+      "Sub-agent 1 (fork) cache miss: 296k tokens re-billed",
+    ]);
+    assert.deepEqual(missed(end(311_000, 500)), []);
+    // A failed request without usage does not reset the comparison.
+    assert.deepEqual(missed(end(0, 0)), []);
+    assert.deepEqual(missed(end(0, 311_500, 70 * 60_000)), [
+      "Sub-agent 1 (fork) cache miss after 70m idle: 312k tokens re-billed",
+    ]);
+    missed({ type: "compaction_end" });
+    assert.deepEqual(missed(end(0, 60_000)), []);
+
+    const reused = await spawnFork();
+    assert.deepEqual(reused(end(310_000, 300)), []);
+
+    // Another model has its own cache, so its first request cannot miss.
+    const otherModel = await spawnFork({ model: "provider/other" });
+    assert.deepEqual(otherModel(end(0, 311_000)), []);
+
+    // Nor is there anything to reuse from before a compaction.
+    branch = [...branch, { type: "compaction" }];
+    const compacted = await spawnFork();
+    assert.deepEqual(compacted(end(0, 60_000)), []);
+
+    writeFileSync(join(agentDir, "settings.json"), "{}");
+    assert.deepEqual(compacted(end(0, 60_000)), []);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
