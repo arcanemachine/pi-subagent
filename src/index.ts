@@ -1469,8 +1469,8 @@ function notifyAgentCompletion(
           : "")
       : "";
   const reusableNudge =
-    isIdle && agent.reusable
-      ? `\n\nAgent ${agent.id} is idle and reusable. Only the ${maxIdleSubagents} most recent idle agents are kept; kill it when no follow-up is expected. Continue it with subagent_continue(${agent.id}, task) only for a direct follow-up to this work; spawn a new sub-agent for new tasks.`
+    isIdle && agent.reusable && maxIdleSubagents > 0
+      ? `\n\nAgent ${agent.id} is idle and reusable. Only the ${maxIdleSubagents} most recent idle agents are kept. Continue it with subagent_continue(${agent.id}, task) only for a direct follow-up to this work; spawn a new sub-agent for new tasks.`
       : "";
 
   const delivered = dispatchCompletionMessage(
@@ -1986,11 +1986,16 @@ function prepareProfileFork(
   return { forkCurrent: false };
 }
 
+/** String-`fork` types are always one-shot, and so is everything when no idle agents are kept. */
+function isReusableType(profile: SubagentProfile): boolean {
+  return !profile.fork && profile.reusable !== false && maxIdleSubagents > 0;
+}
+
 function resolveSpawnReusable(
   profile: SubagentProfile,
   requested?: boolean,
 ): boolean {
-  return profile.reusable ?? requested === true;
+  return isReusableType(profile) && requested !== false;
 }
 
 function spawnSubAgent(
@@ -3606,7 +3611,7 @@ export default function (pi: ExtensionAPI) {
             preparedFork.forkCurrent,
             resolved.forkSameModel,
             preparedFork.parentSessionId,
-            profile.reusable === true,
+            resolveSpawnReusable(profile),
             profile.tools,
             profile.excludeTools,
             preparedFork.systemPromptFile,
@@ -3769,7 +3774,7 @@ export default function (pi: ExtensionAPI) {
         reusable: {
           type: "boolean",
           description:
-            "True only if type is `reusable: optional` and direct follow-up is likely",
+            "Keep idle for direct follow-ups (default true); false for one-shot work",
         },
         model: {
           type: "string",
@@ -4412,13 +4417,7 @@ export default function (pi: ExtensionAPI) {
         const whenToUse = profile.whenToUse || "(not provided)";
         const model = profile.model || "inherit";
         const thinkingLevel = profile.thinkingLevel || "inherit";
-        const reusable = profile.fork
-          ? "false"
-          : profile.reusable === true
-            ? "true"
-            : profile.reusable === false
-              ? "false"
-              : "optional";
+        const reusable = isReusableType(profile);
         const toolLines = [
           ...(profile.tools?.length
             ? [`\n  tools: ${profile.tools.join(", ")}`]
@@ -4442,7 +4441,7 @@ export default function (pi: ExtensionAPI) {
             name,
             model: profile.model ?? "inherit",
             thinkingLevel: profile.thinkingLevel || "inherit",
-            reusable: profile.fork ? false : (profile.reusable ?? null),
+            reusable: isReusableType(profile),
             ...(profile.tools ? { tools: profile.tools } : {}),
             ...(profile.excludeTools
               ? { excludeTools: profile.excludeTools }

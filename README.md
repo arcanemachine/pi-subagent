@@ -68,7 +68,6 @@ For different models, instructions, or session forks, define one or more custom 
       "research": {
         "model": "provider/model",
         "thinkingLevel": "high",
-        "reusable": true,
         "tools": ["read", "grep", "find", "ls"],
         "whenToUse": "Research, source gathering, and focused investigation",
         "extraContext": "Stay focused on your work. Do not expand scope."
@@ -154,7 +153,7 @@ Each entry under `agents` defines one agent type:
 | `whenToUse`     | No       | Description shown by `subagent_list_types` and spawn command completion                             |
 | `extraContext`  | No       | Additional instructions prepended to every task for this agent type                                 |
 | `fork`          | No       | Pi session ID or snapshot path used as the child's starting context                                 |
-| `reusable`      | No       | Keep successful runs alive as idle: `true`, `false`, or omitted to allow spawn-time opt-in          |
+| `reusable`      | No       | Keep successful runs alive as idle (default `true`); `false` makes every run one-shot               |
 | `tools`         | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries)                  |
 | `excludeTools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)                             |
 
@@ -166,15 +165,15 @@ To preserve the parent's prompt cache and provider routing affinity on the child
 
 `fork` accepts optional per-spawn model and thinking-level overrides in both the command (`model:<pattern>`, `thinking:<level>`) and `subagent_spawn` (`model`, `thinking_level`). The model pattern uses Pi's `--model` syntax and is resolved by the child Pi process, including the optional `:<thinking>` suffix (an explicit `thinking`/`thinking_level` wins over the suffix). When neither is given, the fork inherits the parent's current model and thinking level; Pi is told to keep it that way unless there is a good reason, such as you asking. A fork on another model cannot reuse the parent's prompt cache or session-affinity setup, and its history must fit the new model's context window; a thinking-level-only change keeps the same-model cache setup.
 
-Forks are one-shot by default. `subagent_spawn` may pass `reusable: true` to keep a fork alive as `idle` for direct follow-ups. Follow-ups run in the same child session, so they extend the cached prefix instead of forking the parent again; the fork does not see parent messages added after it was spawned.
+Like other agents, a fork stays alive as `idle` for direct follow-ups unless `subagent_spawn` passes `reusable: false`. Follow-ups run in the same child session, so they extend the cached prefix instead of forking the parent again; the fork does not see parent messages added after it was spawned.
 
 With Pi's `notices.cacheMisses` setting on, you are also warned when a sub-agent's request re-bills 20k or more tokens that should have been cached. For a same-model fork this includes its first request, compared with the parent's last one. The warning is only shown to you, not to the model. Forks on `agy` models always miss, because `pi-agy-bridge` replays the history into a new conversation.
 
 A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`, including at spawn time.
 
-Set `reusable` to `true` on an ordinary agent type when you expect direct follow-ups, such as a research agent, or to `false` to forbid reuse. When omitted, runs are not reusable by default, but `subagent_spawn` may pass `reusable: true` to keep that run alive; configured values take precedence. `subagent_list_types` shows this as `reusable: optional`. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents`; at most `maxIdleSubagents` (default `3`) are kept, closing the least recently used ones when exceeded (`0` closes each agent once it becomes idle). Closed agents remain in finished fleet history with their result, and `subagent_continue` tells you to spawn a new agent. Idle agents are stopped when the parent session ends.
+Agents are reusable by default. Set `reusable` to `false` on an agent type to forbid reuse, or let `subagent_spawn` pass `reusable: false` for a single one-shot run. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents`; at most `maxIdleSubagents` (default `3`) are kept, closing the least recently used ones when exceeded (`0` makes every agent one-shot). Closed agents remain in finished fleet history with their result, and `subagent_continue` tells you to spawn a new agent. Idle agents are stopped when the parent session ends.
 
-Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `excludeTools` to block all MCP tools. Restrictions apply to ordinary and reusable agents and to string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
+Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `excludeTools` to block all MCP tools. Restrictions apply to ordinary agents and string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
 
 ### Runtime controls
 

@@ -604,7 +604,7 @@ test("forks the active branch of the current session and cleans up its source", 
   }
 });
 
-test("current-session forks opt into reuse and continue in the same child", async () => {
+test("current-session forks are reusable by default and continue in the same child", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({});
   const cwd = createProjectSettings({
@@ -672,9 +672,13 @@ test("current-session forks opt into reuse and continue in the same child", asyn
     const listedReusable = Object.fromEntries(
       listed.details.agents.map((agent: any) => [agent.name, agent.reusable]),
     );
-    assert.deepEqual(listedReusable, { snapshot: false, fork: null });
+    assert.deepEqual(listedReusable, { snapshot: false, fork: true });
 
-    const oneShot = await run("subagent_spawn", { task: "a", agent: "fork" });
+    const oneShot = await run("subagent_spawn", {
+      task: "a",
+      agent: "fork",
+      reusable: false,
+    });
     assert.equal(oneShot.details.reusable, false);
     assert.equal(spawnCalls[0]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
     children[0]!.proc.emit("exit", 0, null);
@@ -690,7 +694,6 @@ test("current-session forks opt into reuse and continue in the same child", asyn
     const spawned = await run("subagent_spawn", {
       task: "first task",
       agent: "fork",
-      reusable: true,
     });
     assert.equal(spawned.details.reusable, true);
     assert.equal(spawnCalls[2]?.env?.PI_SUBAGENT_KEEP_ALIVE, "1");
@@ -3292,11 +3295,10 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
   const cwd = createProjectSettings({
     research: {
       model: "provider/research",
-      reusable: true,
       tools: ["read", "grep", "web_search"],
       excludeTools: ["bash", "edit", "write"],
     },
-    worker: { model: "provider/worker" },
+    worker: { model: "provider/worker", reusable: false },
   });
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousKeepAlive = process.env.PI_SUBAGENT_KEEP_ALIVE;
@@ -3402,7 +3404,7 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
   }
 });
 
-test("spawn-time reusable opt-in respects configured reusable values", async () => {
+test("agents are reusable unless the type or the spawn opts out", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({});
   const cwd = createProjectSettings({
@@ -3418,6 +3420,7 @@ test("spawn-time reusable opt-in respects configured reusable values", async () 
   const spawnCalls: Array<{ env?: NodeJS.ProcessEnv }> = [];
   const { proc } = createFakeChildProcess();
   const tools: any[] = [];
+  const commands: any[] = [];
   __test.setSpawnProcess(((
     _command: string,
     _args: string[],
@@ -3430,7 +3433,8 @@ test("spawn-time reusable opt-in respects configured reusable values", async () 
   try {
     extension({
       registerTool: (tool: any) => tools.push(tool),
-      registerCommand() {},
+      registerCommand: (name: string, command: any) =>
+        commands.push({ name, command }),
       registerMessageRenderer() {},
       on() {},
       sendMessage() {},
@@ -3452,13 +3456,13 @@ test("spawn-time reusable opt-in respects configured reusable values", async () 
       undefined,
       ctx,
     );
-    assert.match(listed.content[0].text, /flexible[\s\S]*reusable: optional/);
+    assert.match(listed.content[0].text, /flexible[\s\S]*reusable: true/);
     assert.match(listed.content[0].text, /blocked[\s\S]*reusable: false/);
     assert.match(listed.content[0].text, /forced[\s\S]*reusable: true/);
     const listedReusable = Object.fromEntries(
       listed.details.agents.map((agent: any) => [agent.name, agent.reusable]),
     );
-    assert.equal(listedReusable.flexible, null);
+    assert.equal(listedReusable.flexible, true);
     assert.equal(listedReusable.blocked, false);
     assert.equal(listedReusable.forced, true);
 
@@ -3469,11 +3473,12 @@ test("spawn-time reusable opt-in respects configured reusable values", async () 
       reusable?: boolean;
       expected: boolean;
     }> = [
-      { agent: "flexible", expected: false },
+      { agent: "flexible", expected: true },
       { agent: "flexible", reusable: true, expected: true },
       { agent: "flexible", reusable: false, expected: false },
       { agent: "blocked", reusable: true, expected: false },
-      { agent: "forced", reusable: false, expected: true },
+      { agent: "forced", expected: true },
+      { agent: "forced", reusable: false, expected: false },
     ];
     for (const [index, testCase] of cases.entries()) {
       const result = await spawnTool.execute(
@@ -3495,6 +3500,45 @@ test("spawn-time reusable opt-in respects configured reusable values", async () 
         testCase.expected ? "1" : undefined,
       );
     }
+
+    const command = commands.find((entry) => entry.name === "subagent").command;
+    const lastKeepAlive = () =>
+      spawnCalls[spawnCalls.length - 1]?.env?.PI_SUBAGENT_KEEP_ALIVE;
+    const commandCtx = { ...ctx, ui: { notify() {} } };
+    for (const [agent, keepAlive] of [
+      ["flexible", "1"],
+      ["blocked", undefined],
+    ]) {
+      const before = spawnCalls.length;
+      await command.handler(`spawn:${agent} from the command`, commandCtx);
+      assert.equal(spawnCalls.length, before + 1);
+      assert.equal(lastKeepAlive(), keepAlive);
+    }
+
+    // Keeping no idle agents makes every run one-shot.
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ "pi-subagent": { maxIdleSubagents: 0 } }),
+    );
+    const relisted = await listTypesTool.execute(
+      "call-relist",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.ok(
+      relisted.details.agents.every((agent: any) => agent.reusable === false),
+    );
+    const oneShot = await spawnTool.execute(
+      "call-one-shot",
+      { task: "task", agent: "flexible" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(oneShot.details.reusable, false);
+    assert.equal(lastKeepAlive(), undefined);
   } finally {
     __test.resetState();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -3542,7 +3586,6 @@ test("reusable agents settle idle, report continuation, and accept follow-up tas
   assert.ok(sent[0]?.content.includes("first result"));
   assert.ok(sent[0]?.content.includes("idle and reusable"));
   assert.ok(sent[0]?.content.includes("3 most recent idle agents"));
-  assert.ok(sent[0]?.content.includes("kill it when no follow-up"));
   assert.ok(sent[0]?.content.includes(`subagent_continue(${agent.id}, task)`));
   assert.equal(sent[0]?.details?.reusable, true);
 

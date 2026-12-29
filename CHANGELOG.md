@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Keep sub-agents reusable by default, including the built-in `fork`: after a successful run they stay `idle` for direct follow-ups, up to `maxIdleSubagents`. Set `reusable: false` on an agent type, or pass it to `subagent_spawn`, for one-shot runs; a spawn's `false` now also applies to types configured with `true`. Types with a string `fork` stay one-shot.
+- With `maxIdleSubagents: 0`, run sub-agents as one-shot instead of offering follow-ups to an agent that is closed right away.
+- `subagent_list_types` shows `reusable` as `true` or `false` only; `optional` is gone.
+- Stop asking the model to kill finished reusable agents, since the idle limit already closes them.
+
 ## 1.15.0 - 2026-12-29
 
 - Warn when a sub-agent's request re-bills 20k or more tokens that should have been cached, if Pi's `notices.cacheMisses` setting is on. For a same-model fork this includes its first request, compared with the parent's last one.
