@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `/subagent open <id>`, or `o` in the fleet, shows a `pi --fork` command that continues a running, idle or finished sub-agent in its own Pi session. The sub-agent itself keeps working.
+- Save the sessions of sub-agents in `~/.pi/agent/sessions/subagents`, where `pi -c` and `/resume` for the current directory skip them. This includes `fork`, which used to appear there. Agents with a string `fork` still use Pi's normal session folder.
+- Require Pi 1.10.0 or later.
+
 ## 1.19.0 - 2026-12-30
 
 - Agents can give a sub-agent task a short `title`, shown instead of the first line of the task. It is optional.

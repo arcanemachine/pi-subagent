@@ -12,7 +12,7 @@ Give each sub-agent its own model, thinking level, instructions, and time budget
 
 ## Requirements
 
-- Pi 0.84.1 or later
+- Pi 1.10.0 or later
 - A model configured in Pi
 - Node.js 22.19.0 or later for package development
 
@@ -87,15 +87,16 @@ You can also ask Pi to delegate work naturally, for example:
 
 ## Commands
 
-| Command                                                                                   | Action                                   |
-| ----------------------------------------------------------------------------------------- | ---------------------------------------- |
-| `/subagent`                                                                               | Open the live sub-agent fleet            |
-| `/subagent fleet`                                                                         | Open the same fleet window               |
-| `/subagent list`                                                                          | Show the available agent types           |
-| `/subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>` | Start a configured or built-in sub-agent |
-| `/subagent steer <id\|all> <guidance>`                                                    | Redirect one or every running sub-agent  |
-| `/subagent kill <id>`                                                                     | Stop one running sub-agent               |
-| `/subagent killall`                                                                       | Stop every running sub-agent             |
+| Command                                                                                   | Action                                     |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `/subagent`                                                                               | Open the live sub-agent fleet              |
+| `/subagent fleet`                                                                         | Open the same fleet window                 |
+| `/subagent list`                                                                          | Show the available agent types             |
+| `/subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>` | Start a configured or built-in sub-agent   |
+| `/subagent steer <id\|all> <guidance>`                                                    | Redirect one or every running sub-agent    |
+| `/subagent open <id>`                                                                     | Show a `pi --fork` command for a sub-agent |
+| `/subagent kill <id>`                                                                     | Stop one running sub-agent                 |
+| `/subagent killall`                                                                       | Stop every running sub-agent               |
 
 Agent names are exact configuration keys. `fork` is reserved for the built-in current-session fork type and cannot be configured under `agents`. A spawn request cannot override a configured agent's model or session fork; `model` and `thinking` (`model` and `thinking_level` in `subagent_spawn`) are accepted only for `fork`.
 
@@ -103,16 +104,26 @@ Agent names are exact configuration keys. `fork` is reserved for the built-in cu
 
 The fleet presents each sub-agent as a small, selectable Pi session. It shows the current activity, streamed response preview, elapsed time, context usage, and final result when available.
 
-| Key                     | Action                                        |
-| ----------------------- | --------------------------------------------- |
-| `↑` / `↓`, `j` / `k`    | Select a sub-agent                            |
-| `Page Up` / `Page Down` | Scroll the selected session                   |
-| `s`                     | Steer a running agent or continue an idle one |
-| `x` / `X`               | Stop the selected sub-agent / all running     |
-| `r` / `R`               | Remove the selected result / all finished     |
-| `Escape`                | Cancel the current action or close the fleet  |
+| Key                     | Action                                                |
+| ----------------------- | ----------------------------------------------------- |
+| `↑` / `↓`, `j` / `k`    | Select a sub-agent                                    |
+| `Page Up` / `Page Down` | Scroll the selected session                           |
+| `s`                     | Steer a running agent or continue an idle one         |
+| `o`                     | Show a `pi --fork` command for the selected sub-agent |
+| `x` / `X`               | Stop the selected sub-agent / all running             |
+| `r` / `R`               | Remove the selected result / all finished             |
+| `Escape`                | Cancel the current action or close the fleet          |
 
 Stopping and removal require confirmation. Starting and running agents can be steered or stopped; idle reusable agents can be continued with `s` or stopped; completed, errored, and stopped agents can be removed. The fleet retains the 20 most recent finished sessions without keeping their child processes alive, while idle reusable agents stay live up to the idle limit (least recently used closed first), with closed agents remaining in finished history.
+
+## Open a sub-agent as a session
+
+`/subagent open <id>`, or `o` in the fleet, shows a `pi --fork` command that continues a running, idle or finished sub-agent in its own Pi session.
+
+- The new session is a copy, so a running sub-agent keeps working.
+- Run the command in the same directory, because the new session works where you start it.
+- It is a normal session with your usual tools. After an ordinary sub-agent, the first message therefore misses the prompt cache once.
+- Sub-agents save their sessions in `~/.pi/agent/sessions/subagents`. `pi -c` and `/resume` skip them, unless you press `Tab` in `/resume` to show all directories. Agents with a string `fork` use Pi's normal session folder instead. Nothing is deleted automatically.
 
 ## Agent tools
 
@@ -172,7 +183,7 @@ Like other agents, a fork stays alive as `idle` for direct follow-ups unless `su
 
 With Pi's `notices.cacheMisses` setting on, you are also warned when a sub-agent's request re-bills 20k or more tokens that should have been cached. For a same-model fork this includes its first request, compared with the parent's last one. The warning is only shown to you, not to the model. Forks on `agy` models always miss, because `pi-agy-bridge` replays the history into a new conversation.
 
-A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Forked agents create persistent child sessions; ordinary agents do not. Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`, including at spawn time.
+A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolved from the project working directory. Every agent saves its session; see [Open a sub-agent as a session](#open-a-sub-agent-as-a-session). Snapshots created by [`pi-session-snapshot`](https://github.com/arcanemachine/pi-session-snapshot) can be used as fork sources. Any profile with a string `fork` is one-shot and ignores `reusable`, including at spawn time.
 
 Agents are reusable by default. Set `reusable` to `false` on an agent type to forbid reuse, or let `subagent_spawn` pass `reusable: false` for a single one-shot run. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents`; at most `maxIdleSubagents` (default `3`) are kept, closing the least recently used ones when exceeded (`0` makes every agent one-shot). Closed agents remain in finished fleet history with their result, and `subagent_continue` tells you to spawn a new agent. Idle agents are stopped when the parent session ends.
 
@@ -203,7 +214,7 @@ Ordinary children receive the child-only `subagent_complete` tool for returning 
 
 Successful reusable agents stay alive in `idle` status instead of exiting, and each `subagent_continue` run reports completion normally with the same agent ID. When more than `maxIdleSubagents` are idle, the least recently used idle agents are closed without extra notifications; their results and activity remain in the recent fleet history. Non-reusable agents, errored agents, and stopped agents leave active status and remain available in the recent fleet history. Switching or starting a new parent session stops current children, including idle ones, and clears the recent fleet history; reloading the extension preserves running and idle sub-agents plus recent fleet history, and queues completions until reload startup finishes. If a reload fails to load the extension, a 60-second watchdog stops orphaned children.
 
-Activity and response previews are kept in bounded memory. Each sub-agent runs as a separate Pi child process; forked agents preserve the source session context, while ordinary tasks do not create persistent sessions. Current-session forks use a temporary branch-only fork source that is removed once the child goes idle or exits.
+Activity and response previews are kept in bounded memory. Each sub-agent runs as a separate Pi child process and saves its session; forked agents preserve the source session context. Current-session forks use a temporary branch-only fork source that is removed once the child goes idle or exits.
 
 ## Development
 

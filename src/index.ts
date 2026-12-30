@@ -10,6 +10,7 @@ import {
   calculateContextTokens,
   getAgentDir,
   getMarkdownTheme,
+  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import {
   Box,
@@ -32,12 +33,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   openSubagentFleet,
   type FleetAgentDetail,
   type FleetAgentSummary,
   type FleetDataSource,
+  type SavedSession,
 } from "./fleet";
 
 type ThinkingLevel =
@@ -138,6 +140,7 @@ interface SubAgent {
   pendingCheckin?: boolean;
   pendingCheckinRequestId?: string;
   completionDelivered?: boolean;
+  session?: SavedSession;
 }
 
 type CompletionOptions = { triggerTurn?: boolean };
@@ -560,14 +563,20 @@ function buildSubAgentArgs(
   fork?: string,
   tools?: string[],
   excludeTools?: string[],
-  sessionId?: string,
+  sessionId: string = randomUUID(),
+  sessionDir?: string,
+  name = "",
 ): string[] {
+  // A leading dash would be read as another option.
+  const sessionName = name.replace(/^[-\s]+/, "");
   const args = [
     "--mode",
     "rpc",
-    ...(fork
-      ? ["--fork", fork, ...(sessionId ? ["--session-id", sessionId] : [])]
-      : ["--no-session"]),
+    ...(fork ? ["--fork", fork] : []),
+    ...(sessionDir ? ["--session-dir", sessionDir] : []),
+    "--session-id",
+    sessionId,
+    ...(sessionName ? ["--name", sessionName] : []),
     "--model",
     model,
     "--thinking",
@@ -1098,6 +1107,9 @@ function seedClaudeBridgeForkState(
     return undefined;
   }
 }
+
+const NEW_SESSION_ID_WARNING =
+  /[^\n]*No project session found with id '[^']*'; creating a new session[^\n]*\n?/;
 
 function readForkSystemPromptFile(): string | undefined {
   const promptFile = process.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE?.trim();
@@ -2079,6 +2091,7 @@ function spawnSubAgent(
   tools?: string[],
   excludeTools?: string[],
   forkSystemPromptFile?: string,
+  title?: unknown,
 ): SubAgent {
   const id = String(persistedState.nextAgentId++);
   // Configured session-ID/path forks stay one-shot; current-session forks may
@@ -2092,13 +2105,24 @@ function spawnSubAgent(
       ? seedClaudeBridgeForkState(forkParentSessionId)
       : undefined;
 
+  const taskTitle = getAgentTitle(task, title);
+  const sessionId = seededBridgeState?.childSessionId ?? randomUUID();
+  // A separate folder keeps sub-agents out of `pi -c` and `/resume`, and
+  // `pi --fork` still finds them. With a configured fork, the option would also
+  // change where Pi looks for the source.
+  const sessionDir =
+    fork && !forkCurrent
+      ? undefined
+      : join(getAgentDir(), "sessions", "subagents");
   const args = buildSubAgentArgs(
     model,
     thinkingLevel,
     fork,
     tools,
     excludeTools,
-    seededBridgeState?.childSessionId,
+    sessionId,
+    sessionDir,
+    taskTitle,
   );
 
   const childEnv: NodeJS.ProcessEnv = {
@@ -2159,7 +2183,8 @@ function spawnSubAgent(
     id,
     process: proc,
     task,
-    taskTitle: getTaskTitle(task),
+    taskTitle,
+    session: { id: sessionId, dir: sessionDir, cwd },
     agentType,
     model,
     thinkingLevel,
@@ -2216,7 +2241,10 @@ function spawnSubAgent(
 
   // Handle stderr
   proc.stderr?.on("data", (data: Buffer) => {
-    const stderrText = data.toString().trim();
+    const stderrText = data
+      .toString()
+      .replace(NEW_SESSION_ID_WARNING, "")
+      .trim();
     if (stderrText) {
       recordActivity(agent, `stderr: ${stderrText}`);
       agent.lastAction = `stderr: ${stderrText.slice(0, 60)}`;
@@ -2573,6 +2601,39 @@ function killSubAgent(id: string): {
   return { ok: true };
 }
 
+/** The command that copies a sub-agent's session into a new one. */
+function getForkCommand(
+  id: string,
+  parentSessionDir: string,
+): { ok: boolean; message: string } {
+  const session = (activeAgents.get(id) ?? recentFleetAgents.get(id))?.session;
+  if (!session) return { ok: false, message: `Sub-agent ${id} not found` };
+
+  const find = (dir?: string) =>
+    SessionManager.findById(session.cwd, session.id, dir);
+  const file = find(session.dir) ?? find() ?? find(parentSessionDir);
+  if (!file) {
+    return { ok: false, message: `Sub-agent ${id} has no saved session yet.` };
+  }
+
+  // Pi finds a short ID only if the user has not moved its session folder.
+  const sessionsDir = resolve(getAgentDir(), "sessions");
+  const target =
+    dirname(resolve(parentSessionDir)) === sessionsDir
+      ? session.id.slice(0, 8)
+      : quoteForShell(file);
+  return {
+    ok: true,
+    message: `Fork sub-agent ${id} from this directory:\npi --fork ${target}`,
+  };
+}
+
+function quoteForShell(value: string): string {
+  return /[^\w@%+=:,./-]/.test(value)
+    ? `'${value.replace(/'/g, "'\\''")}'`
+    : value;
+}
+
 type SteerFailureReason =
   | "not_found"
   | "already_finished"
@@ -2858,6 +2919,7 @@ function toFleetAgentDetail(agent: SubAgent): FleetAgentDetail {
     completionResult: agent.completionResult,
     timeoutSeconds: agent.timeoutSeconds,
     timeoutAt: agent.timeoutAt,
+    session: agent.session,
   };
 }
 
@@ -3567,6 +3629,14 @@ export default function (pi: ExtensionAPI) {
     },
   );
 
+  const showForkCommand = (id: string, ctx: ExtensionContext) => {
+    const { ok, message } = getForkCommand(
+      id,
+      ctx.sessionManager.getSessionDir(),
+    );
+    ctx.ui.notify(message, ok ? "info" : "error");
+  };
+
   // Register /subagent command
   pi.registerCommand("subagent", {
     description: "Spawn and manage sub-agents",
@@ -3579,6 +3649,10 @@ export default function (pi: ExtensionAPI) {
       const baseItems = [
         { value: "fleet", label: "fleet — Open the live sub-agent window" },
         { value: "list", label: "list — Show the available agent types" },
+        {
+          value: "open",
+          label: "open <id> — Show a pi --fork command for a sub-agent",
+        },
         { value: "kill", label: "kill <id> — Kill a specific sub-agent" },
         { value: "killall", label: "killall — Kill all sub-agents" },
         {
@@ -3719,11 +3793,13 @@ export default function (pi: ExtensionAPI) {
           }
 
           fleetOpen = true;
+          let openId: string | undefined;
           try {
-            await openSubagentFleet(ctx, fleetDataSource);
+            openId = await openSubagentFleet(ctx, fleetDataSource);
           } finally {
             fleetOpen = false;
           }
+          if (openId) showForkCommand(openId, ctx);
           return;
         }
 
@@ -3794,6 +3870,15 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
+        case "open": {
+          if (!subArgs) {
+            ctx.ui.notify("Usage: /subagent open <id>", "error");
+            return;
+          }
+          showForkCommand(subArgs, ctx);
+          return;
+        }
+
         case "kill":
           if (!subArgs) {
             ctx.ui.notify("Usage: /subagent kill <id>", "error");
@@ -3821,7 +3906,7 @@ export default function (pi: ExtensionAPI) {
 
         default:
           ctx.ui.notify(
-            `${SPAWN_USAGE} | fleet|list|steer|kill|killall`,
+            `${SPAWN_USAGE} | fleet|list|open|steer|kill|killall`,
             "error",
           );
       }
@@ -4016,9 +4101,9 @@ export default function (pi: ExtensionAPI) {
         profile.tools,
         profile.excludeTools,
         preparedFork.systemPromptFile,
+        params.title,
       );
       agent.cacheBaseline = preparedFork.cacheBaseline;
-      agent.taskTitle = getAgentTitle(params.task, params.title);
 
       return {
         content: [{ type: "text", text: formatSubagentSpawnMessage(agent) }],

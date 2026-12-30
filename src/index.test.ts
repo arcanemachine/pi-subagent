@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { initTheme } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, initTheme } from "@earendil-works/pi-coding-agent";
 import extension, { __test } from "./index";
 import {
   SubagentFleetComponent,
@@ -46,6 +46,15 @@ function createFakeChildProcess() {
   };
   (proc as any).kill = () => {};
   return { proc, writes };
+}
+
+/** Drop the options that name a session, whose values differ on each run. */
+function withoutSessionArgs(args: string[]): string[] {
+  const options = ["--session-dir", "--session-id", "--name"];
+  return args.filter(
+    (arg, index) =>
+      !options.includes(arg) && !options.includes(args[index - 1] ?? ""),
+  );
 }
 
 function assistantMessage(
@@ -221,18 +230,19 @@ test("deepMergeRecords replaces non-record values and merges nested records", ()
   );
 });
 
-test("builds persistent fork arguments without no-session", () => {
-  assert.deepEqual(__test.buildSubAgentArgs("provider/model", "high"), [
-    "--mode",
-    "rpc",
-    "--no-session",
-    "--model",
-    "provider/model",
-    "--thinking",
-    "high",
-  ]);
+test("builds arguments for saved sessions", () => {
   assert.deepEqual(
-    __test.buildSubAgentArgs("provider/model", "high", "~/.pi/snapshot.jsonl"),
+    withoutSessionArgs(__test.buildSubAgentArgs("provider/model", "high")),
+    ["--mode", "rpc", "--model", "provider/model", "--thinking", "high"],
+  );
+  assert.deepEqual(
+    withoutSessionArgs(
+      __test.buildSubAgentArgs(
+        "provider/model",
+        "high",
+        "~/.pi/snapshot.jsonl",
+      ),
+    ),
     [
       "--mode",
       "rpc",
@@ -245,17 +255,18 @@ test("builds persistent fork arguments without no-session", () => {
     ],
   );
   assert.deepEqual(
-    __test.buildSubAgentArgs(
-      "provider/model",
-      "low",
-      undefined,
-      ["read", "grep", "mcp__docs__*"],
-      ["bash", "edit", "write"],
+    withoutSessionArgs(
+      __test.buildSubAgentArgs(
+        "provider/model",
+        "low",
+        undefined,
+        ["read", "grep", "mcp__docs__*"],
+        ["bash", "edit", "write"],
+      ),
     ),
     [
       "--mode",
       "rpc",
-      "--no-session",
       "--model",
       "provider/model",
       "--thinking",
@@ -266,6 +277,27 @@ test("builds persistent fork arguments without no-session", () => {
       "bash,edit,write",
     ],
   );
+
+  const named = (name: string) =>
+    __test.buildSubAgentArgs(
+      "m",
+      "low",
+      undefined,
+      undefined,
+      undefined,
+      "the-id",
+      "/sessions",
+      name,
+    );
+  assert.deepEqual(named("-- Fix it").slice(2, 8), [
+    "--session-dir",
+    "/sessions",
+    "--session-id",
+    "the-id",
+    "--name",
+    "Fix it",
+  ]);
+  assert.ok(!named(" - ").includes("--name"));
 });
 
 test("normalizes supported thinking levels and preserves explicit off", () => {
@@ -540,7 +572,11 @@ test("forks the active branch of the current session and cleans up its source", 
     assert.ok(forkIndex >= 0);
     const forkSource = args[forkIndex + 1];
     assert.ok(forkSource?.includes("pi-subagent-fork-"));
-    assert.deepEqual(args.slice(forkIndex + 2), [
+    assert.equal(
+      args[args.indexOf("--session-dir") + 1],
+      join(getAgentDir(), "sessions", "subagents"),
+    );
+    assert.deepEqual(withoutSessionArgs(args).slice(forkIndex + 2), [
       "--model",
       "provider/current/model-id",
       "--thinking",
@@ -1254,7 +1290,7 @@ test("spawns configured fork sessions from the project cwd", async () => {
     assert.deepEqual(
       {
         command: spawnCalls[0]?.command,
-        args: spawnCalls[0]?.args,
+        args: withoutSessionArgs(spawnCalls[0]?.args ?? []),
       },
       {
         command: "pi",
@@ -1423,10 +1459,9 @@ test("inherits the current model for configured agents without a model", async (
       undefined,
       ctx,
     );
-    assert.deepEqual(spawnCalls[0]?.args, [
+    assert.deepEqual(withoutSessionArgs(spawnCalls[0]?.args ?? []), [
       "--mode",
       "rpc",
-      "--no-session",
       "--model",
       "provider/current/model/current",
       "--thinking",
@@ -1673,7 +1708,7 @@ test("formats spawn output for agents and users", async () => {
 
   __test.setSpawnProcess(((command: string, args: string[]) => {
     assert.equal(command, "pi");
-    assert.deepEqual(args.slice(0, 3), ["--mode", "rpc", "--no-session"]);
+    assert.deepEqual(args.slice(0, 3), ["--mode", "rpc", "--session-dir"]);
     return fakeProcess;
   }) as never);
 
@@ -5019,6 +5054,161 @@ test("fleet shows a title only when it adds to the task", () => {
   }
 });
 
+test("shows a pi --fork command for a sub-agent without stopping it", async () => {
+  __test.resetState();
+  const agentDir = createAgentSettingsDir({
+    "pi-subagent": {
+      agents: {
+        worker: { model: "provider/worker" },
+        snapshot: { model: "provider/worker", fork: "some-id" },
+      },
+    },
+  });
+  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-test-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const children: Array<
+    ReturnType<typeof createFakeChildProcess> & { args: string[] }
+  > = [];
+  __test.setSpawnProcess(((_command: string, args: string[]) => {
+    const child = createFakeChildProcess();
+    children.push({ ...child, args });
+    return child.proc;
+  }) as never);
+
+  const tools: any[] = [];
+  let command: any;
+  let notice = "";
+  let parentSessionDir = join(agentDir, "sessions", "--project--");
+  const ctx = {
+    cwd,
+    hasUI: true,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    ui: { notify: (message: string) => (notice = message), setStatus() {} },
+    sessionManager: { getSessionDir: () => parentSessionDir },
+  };
+  const spawn = async (agent: string) => {
+    const result = await tools
+      .find((tool) => tool.name === "subagent_spawn")
+      .execute(
+        "call",
+        { task: "long task", title: "Short subject", agent },
+        undefined,
+        undefined,
+        ctx,
+      );
+    return String(result.details.agentId);
+  };
+  const open = async (id: string) => {
+    await command.handler(`open ${id}`, ctx);
+    return notice;
+  };
+  const save = (dir: string, id: string) => {
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `now_${id}.jsonl`);
+    writeFileSync(
+      file,
+      `${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd })}\n`,
+    );
+    return file;
+  };
+
+  try {
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand: (_name: string, value: any) => (command = value),
+      registerMessageRenderer() {},
+      on() {},
+      sendMessage() {},
+      getThinkingLevel: () => "high",
+    } as any);
+
+    const id = await spawn("worker");
+    const { proc, writes, args } = children[0]!;
+    const option = (name: string, from = args) => from[from.indexOf(name) + 1]!;
+    assert.equal(option("--name"), "Short subject");
+    const sessionId = option("--session-id");
+    // Pi searches every folder in its session folder for a short ID.
+    const sessionsDir = option("--session-dir");
+    assert.equal(sessionsDir, join(agentDir, "sessions", "subagents"));
+
+    // Pi warns about every new session ID; that is expected here.
+    proc.stderr!.emit(
+      "data",
+      Buffer.from(
+        `\x1b[33mWarning: No project session found with id '${sessionId}'; creating a new session with that id.\x1b[39m\n`,
+      ),
+    );
+    const source = __test.createFleetDataSource();
+    assert.deepEqual(source.getAgent(id)?.activity, []);
+
+    assert.match(await open(id), /has no saved session yet/);
+    save(sessionsDir, sessionId);
+    const shortCommand = `Fork sub-agent ${id} from this directory:\npi --fork ${sessionId.slice(0, 8)}`;
+    assert.equal(await open(id), shortCommand);
+    assert.equal(writes.length, 1);
+    assert.equal(source.getAgent(id)?.status, "starting");
+
+    source.stop(id);
+    assert.equal(source.getAgent(id)?.status, "interrupted");
+    assert.equal(await open(id), shortCommand);
+
+    // Pi looks for the source of a configured fork in the same folder, so its
+    // own folder is kept. A short ID does not work once that has moved.
+    const snapshotId = await spawn("snapshot");
+    assert.ok(!children[1]!.args.includes("--session-dir"));
+    parentSessionDir = join(agentDir, "it's moved");
+    const file = save(
+      parentSessionDir,
+      option("--session-id", children[1]!.args),
+    );
+    assert.ok(
+      (await open(snapshotId)).endsWith(
+        `\npi --fork '${file.replace("'", "'\\''")}'`,
+      ),
+    );
+
+    assert.match(await open("99"), /not found/);
+  } finally {
+    __test.resetState();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("fleet closes to show the fork command", () => {
+  const agent: FleetAgentDetail = {
+    id: "7",
+    status: "running",
+    taskTitle: "task",
+    task: "task",
+    startTime: Date.now() - 1000,
+    activity: [],
+    currentResponsePreview: "",
+  };
+  const opened: Array<string | undefined> = [];
+  const component = new SubagentFleetComponent(
+    { terminal: { rows: 24, columns: 90 }, requestRender() {} } as never,
+    {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as never,
+    { listAgents: () => [agent], getAgent: () => agent } as never,
+    (id) => opened.push(id),
+    60_000,
+  );
+  try {
+    component.handleInput("o");
+    assert.deepEqual(opened, ["7"]);
+  } finally {
+    component.dispose();
+  }
+});
+
 test("fleet page keys scroll detail by three lines", () => {
   const agent: FleetAgentDetail = {
     id: "scrolling-agent",
@@ -5904,10 +6094,6 @@ test("non-claude-bridge forks and non-fork claude-bridge agents do not seed brid
       otherProviderHarness.ctx,
     );
     assert.equal(
-      otherProviderHarness.spawnCalls[0]!.args.includes("--session-id"),
-      false,
-    );
-    assert.equal(
       otherProviderHarness.spawnCalls[0]!.options?.env
         ?.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
       undefined,
@@ -5930,14 +6116,6 @@ test("non-claude-bridge forks and non-fork claude-bridge agents do not seed brid
       undefined,
       undefined,
       nonForkHarness.ctx,
-    );
-    assert.equal(
-      nonForkHarness.spawnCalls[0]!.args.includes("--session-id"),
-      false,
-    );
-    assert.equal(
-      nonForkHarness.spawnCalls[0]!.args.includes("--no-session"),
-      true,
     );
     assert.equal(
       nonForkHarness.spawnCalls[0]!.options?.env
@@ -6036,7 +6214,6 @@ test("claude-bridge fork falls back safely when parent bridge state is missing o
 
         const args = harness.spawnCalls[0]!.args;
         assert.ok(args.includes("--fork"), testCase.label);
-        assert.equal(args.includes("--session-id"), false, testCase.label);
         if (testCase.content !== null) {
           assert.equal(readdirSync(sessionsDir).length, 1, testCase.label);
           assert.equal(
@@ -6747,7 +6924,6 @@ test("fork cache identity is kept for same-model thinking overrides and skipped 
     );
     const crossArgs = crossProvider.spawnCalls[0]!.args;
     assert.ok(crossArgs.includes("--fork"));
-    assert.equal(crossArgs.includes("--session-id"), false);
     assert.deepEqual(crossArgs.slice(-4), [
       "--model",
       "openai/gpt-6.1-sol",
@@ -6789,7 +6965,6 @@ test("fork cache identity is kept for same-model thinking overrides and skipped 
       otherModelSameProvider.ctx,
     );
     const otherArgs = otherModelSameProvider.spawnCalls[0]!.args;
-    assert.equal(otherArgs.includes("--session-id"), false);
     assert.equal(
       otherModelSameProvider.spawnCalls[0]!.options.env
         .PI_SUBAGENT_FORK_PARENT_SESSION_ID,

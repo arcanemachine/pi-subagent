@@ -36,6 +36,13 @@ export interface FleetAgentSummary {
   contextTokens?: number;
 }
 
+export interface SavedSession {
+  id: string;
+  /** Unset when Pi chooses the folder. */
+  dir?: string;
+  cwd: string;
+}
+
 export interface FleetAgentDetail extends FleetAgentSummary {
   task: string;
   activity: readonly string[];
@@ -43,6 +50,7 @@ export interface FleetAgentDetail extends FleetAgentSummary {
   completionResult?: string;
   timeoutSeconds?: number;
   timeoutAt?: number;
+  session?: SavedSession;
 }
 
 export interface FleetActionResult {
@@ -164,7 +172,7 @@ export class SubagentFleetComponent implements Component, Focusable {
     private readonly tui: TUI,
     private readonly theme: Theme,
     private readonly source: FleetDataSource,
-    private readonly done: (result: undefined) => void,
+    private readonly done: (openId: string | undefined) => void,
     refreshMs = DEFAULT_REFRESH_MS,
   ) {
     this.input.onSubmit = (value) => this.submitSteer(value);
@@ -406,6 +414,12 @@ export class SubagentFleetComponent implements Component, Focusable {
     }
     if (matchesKey(data, "s")) {
       this.beginSteer();
+      return;
+    }
+    if (matchesKey(data, "o")) {
+      // The command is shown after the window closes, so that it stays visible.
+      const selected = this.agents[this.selected];
+      if (selected) this.done(selected.id);
       return;
     }
     if (matchesKey(data, "r")) {
@@ -761,8 +775,8 @@ export class SubagentFleetComponent implements Component, Focusable {
       this.mode === "steer"
         ? " Enter send · Esc cancel"
         : this.feedback
-          ? ` ${this.feedback} · ↑↓ agents · s steer/continue · r remove · x stop · Esc close`
-          : ` ↑↓/jk agent · PgUp/PgDn session · s steer/continue · r/R remove · x/X stop · Esc close · ${position}`;
+          ? ` ${this.feedback} · ↑↓ agents · s steer/continue · o open · r remove · x stop · Esc close`
+          : ` ↑↓/jk agent · PgUp/PgDn session · s steer/continue · o open · r/R remove · x/X stop · Esc close · ${position}`;
     lines.push(
       border("│") + fit(this.theme.fg("dim", footer), innerWidth) + border("│"),
     );
@@ -784,8 +798,8 @@ export class SubagentFleetComponent implements Component, Focusable {
 export async function openSubagentFleet(
   ctx: ExtensionContext,
   source: FleetDataSource,
-): Promise<void> {
-  await ctx.ui.custom<undefined>(
+): Promise<string | undefined> {
+  return ctx.ui.custom<string | undefined>(
     (tui, theme, _keybindings, done) =>
       new SubagentFleetComponent(tui, theme, source, done),
     {
