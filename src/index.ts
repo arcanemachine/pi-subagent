@@ -3033,17 +3033,56 @@ function getSubagentSpawnTaskTitle(details: SubagentSpawnPresentation): string {
   return details.taskTitle || getTaskTitle(details.task || "");
 }
 
+type HeaderColors = { name: ThemeColor; body: ThemeColor };
+const MESSAGE_COLORS: HeaderColors = {
+  name: "customMessageLabel",
+  body: "customMessageText",
+};
+const TOOL_COLORS: HeaderColors = { name: "toolTitle", body: "toolOutput" };
+
+const OUTCOME_COLORS: Record<string, ThemeColor> = {
+  completed: "success",
+  errored: "error",
+  "was interrupted": "warning",
+};
+const SUBAGENT_HEADER =
+  /^(\S+ )(Sub-agent \S+)( )(completed|errored|was interrupted|spawned|continued|check-in)(.*? \| \[[^\]]*\])(.*)$/;
+
+/** Color a line such as "🤖✅ Sub-agent 6 completed in 54s | [neon] Title". */
+function styleSubagentHeader(
+  line: string,
+  theme: Theme,
+  colors: HeaderColors,
+): string {
+  const match = SUBAGENT_HEADER.exec(line);
+  if (!match) return theme.fg(colors.body, line);
+  const [, emoji, name, space, state, metadata, title] = match as unknown as [
+    string,
+    ...string[],
+  ];
+  return (
+    emoji +
+    theme.fg(colors.name, theme.bold(name!)) +
+    space +
+    theme.fg(OUTCOME_COLORS[state!] ?? colors.body, state!) +
+    theme.fg("dim", metadata!) +
+    theme.fg("text", title!)
+  );
+}
+
 function renderCompactSubagentSpawn(
   details: SubagentSpawnPresentation,
   theme: Theme,
-  textColor: ThemeColor,
+  colors: HeaderColors,
   action: "spawned" | "continued" = "spawned",
 ): Component {
   const title = getSubagentSpawnTaskTitle(details);
   const emoji = action === "continued" ? "🤖🔁" : "🤖🚀";
-  const status = `${emoji} Sub-agent ${details.agentId || "?"} ${action}`;
-  const metadata = ` | [${details.agentType || "unknown"}] ${title}`;
-  const text = theme.fg("accent", status) + theme.fg(textColor, metadata);
+  const text = styleSubagentHeader(
+    `${emoji} Sub-agent ${details.agentId || "?"} ${action} | [${details.agentType || "unknown"}] ${title}`,
+    theme,
+    colors,
+  );
 
   return {
     render(width: number): string[] {
@@ -3069,40 +3108,25 @@ function renderCompactSubagentSpawn(
 function renderExpandedSubagentSpawn(
   details: SubagentSpawnPresentation,
   theme: Theme,
-  textColor: ThemeColor,
+  colors: HeaderColors,
 ): Component {
   const container = new Container();
+  const heading = (text: string) =>
+    new Text(theme.fg(colors.name, theme.bold(text)), 0, 0);
+  const field = (label: string, value: string) =>
+    new Text(theme.fg("dim", `${label}: `) + theme.fg("text", value), 0, 0);
+  container.addChild(heading("🤖🚀 Sub-agent spawned"));
+  container.addChild(new Spacer(1));
+  container.addChild(field("Agent ID", details.agentId || "?"));
+  container.addChild(field("Agent type", details.agentType || "(unknown)"));
   container.addChild(
-    new Text(theme.fg("accent", theme.bold("🤖🚀 Sub-agent spawned")), 0, 0),
+    field("Soft time budget", formatSubagentTimeout(details.timeoutSeconds)),
   );
   container.addChild(new Spacer(1));
-  container.addChild(
-    new Text(theme.fg(textColor, `Agent ID: ${details.agentId || "?"}`), 0, 0),
-  );
-  container.addChild(
-    new Text(
-      theme.fg(textColor, `Agent type: ${details.agentType || "(unknown)"}`),
-      0,
-      0,
-    ),
-  );
-  container.addChild(
-    new Text(
-      theme.fg(
-        textColor,
-        `Soft time budget: ${formatSubagentTimeout(details.timeoutSeconds)}`,
-      ),
-      0,
-      0,
-    ),
-  );
-  container.addChild(new Spacer(1));
-  container.addChild(
-    new Text(theme.fg("toolTitle", theme.bold("Task:")), 0, 0),
-  );
+  container.addChild(heading("Task:"));
   container.addChild(
     new Markdown(details.task || "(empty task)", 0, 0, getMarkdownTheme(), {
-      color: (text: string) => theme.fg(textColor, text),
+      color: (text: string) => theme.fg(colors.body, text),
     }),
   );
   const footer = getDefaultSubagentFooter(details);
@@ -3117,11 +3141,11 @@ function renderSubagentSpawnContent(
   details: SubagentSpawnPresentation,
   expanded: boolean,
   theme: Theme,
-  textColor: ThemeColor,
+  colors: HeaderColors,
 ): Component {
   return expanded
-    ? renderExpandedSubagentSpawn(details, theme, textColor)
-    : renderCompactSubagentSpawn(details, theme, textColor);
+    ? renderExpandedSubagentSpawn(details, theme, colors)
+    : renderCompactSubagentSpawn(details, theme, colors);
 }
 
 function renderSubagentSpawnMessage(
@@ -3133,16 +3157,14 @@ function renderSubagentSpawnMessage(
     theme.bg("customMessageBg", text),
   );
   box.addChild(
-    renderSubagentSpawnContent(details, expanded, theme, "customMessageText"),
+    renderSubagentSpawnContent(details, expanded, theme, MESSAGE_COLORS),
   );
   return box;
 }
 
 /**
- * Render a sub-agent custom message as a Ctrl+O-collapsible block.
- * Collapsed shows a concise one-liner; expanded shows the full message content.
- * Styling mirrors Pi's built-in custom-message component (customMessageBg +
- * customMessageText) so collapsed/expanded blocks match other custom messages.
+ * Render a sub-agent custom message as a Ctrl+O-collapsible block: the header
+ * line alone, or the full content below it.
  */
 function renderSubagentMessage(
   content: MessageContent,
@@ -3151,15 +3173,25 @@ function renderSubagentMessage(
   theme: Theme,
 ): Component {
   const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
-  if (expanded) {
-    const text = getSubagentSpawnText(content);
+  const addHeader = (line: string) =>
     box.addChild(
-      new Markdown(text, 0, 0, getMarkdownTheme(), {
+      new Text(styleSubagentHeader(line, theme, MESSAGE_COLORS), 0, 0),
+    );
+  if (!expanded) {
+    addHeader(collapsedLine);
+    return box;
+  }
+
+  const [header = "", ...rest] = getSubagentSpawnText(content).split("\n");
+  const body = rest.join("\n").trimStart();
+  addHeader(header);
+  if (body) {
+    box.addChild(new Spacer(1));
+    box.addChild(
+      new Markdown(body, 0, 0, getMarkdownTheme(), {
         color: (t: string) => theme.fg("customMessageText", t),
       }),
     );
-  } else {
-    box.addChild(new Text(theme.fg("customMessageText", collapsedLine), 0, 0));
   }
   return box;
 }
@@ -3281,55 +3313,6 @@ function renderSubagentSteerResult(
   return expanded
     ? renderExpandedSubagentSteer(result, details, theme, isError)
     : renderCompactSubagentSteer(details, theme, isError);
-}
-
-function getCompletionStatus(
-  details: SubagentCompleteDetails | undefined,
-): "completed" | "error" | "interrupted" {
-  if (details?.status === "error") return "error";
-  if (details?.status === "interrupted") return "interrupted";
-  return "completed";
-}
-
-function getCompletionStatusColor(
-  status: "completed" | "error" | "interrupted",
-): ThemeColor {
-  if (status === "error") return "error";
-  if (status === "interrupted") return "warning";
-  return "success";
-}
-
-function renderSubagentCompletionMessage(
-  content: MessageContent,
-  expanded: boolean,
-  collapsedLine: string,
-  details: SubagentCompleteDetails | undefined,
-  theme: Theme,
-): Component {
-  const status = getCompletionStatus(details);
-  const statusColor = getCompletionStatusColor(status);
-  const background = status === "error" ? "toolErrorBg" : "customMessageBg";
-  const box = new Box(1, 1, (text: string) => theme.bg(background, text));
-
-  if (!expanded) {
-    box.addChild(new Text(theme.fg(statusColor, collapsedLine), 0, 0));
-    return box;
-  }
-
-  const text = getSubagentSpawnText(content);
-  const firstNewline = text.indexOf("\n");
-  const header = firstNewline < 0 ? text : text.slice(0, firstNewline);
-  const body = firstNewline < 0 ? "" : text.slice(firstNewline + 1).trimStart();
-  box.addChild(new Text(theme.fg(statusColor, header), 0, 0));
-  if (body) {
-    box.addChild(new Spacer(1));
-    box.addChild(
-      new Markdown(body, 0, 0, getMarkdownTheme(), {
-        color: (value: string) => theme.fg("customMessageText", value),
-      }),
-    );
-  }
-  return box;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -3559,13 +3542,7 @@ export default function (pi: ExtensionAPI) {
       const agentType = details?.agentType || "unknown";
       const taskTitle = details?.taskTitle || "(untitled task)";
       const collapsed = `${emoji} Sub-agent ${details?.agentId ?? "?"} ${statusText} in ${duration} | [${agentType}] ${taskTitle}`;
-      return renderSubagentCompletionMessage(
-        message.content,
-        expanded,
-        collapsed,
-        details,
-        theme,
-      );
+      return renderSubagentMessage(message.content, expanded, collapsed, theme);
     },
   );
 
@@ -4072,7 +4049,7 @@ export default function (pi: ExtensionAPI) {
         return new Text(theme.fg(color, text || "(no output)"), 0, 0);
       }
 
-      return renderSubagentSpawnContent(details, expanded, theme, "toolOutput");
+      return renderSubagentSpawnContent(details, expanded, theme, TOOL_COLORS);
     },
   });
 
@@ -4172,7 +4149,12 @@ export default function (pi: ExtensionAPI) {
           | (SubagentSpawnPresentation & { continued?: boolean })
           | undefined;
         if (details?.continued && details.taskTitle) {
-          return renderCompactSubagentSpawn(details, theme, color, "continued");
+          return renderCompactSubagentSpawn(
+            details,
+            theme,
+            TOOL_COLORS,
+            "continued",
+          );
         }
         const firstLine = text.split("\n")[0] || text;
         return new Text(theme.fg(color, firstLine), 0, 0);

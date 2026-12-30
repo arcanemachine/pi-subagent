@@ -4,6 +4,7 @@
 
 - Agents can give a sub-agent task a short `title`, shown instead of the first line of the task. It is optional.
 - The collapsed line for a continued sub-agent shows its ID, type and title.
+- Sub-agent messages share one color scheme: only the outcome is green, red or yellow, instead of the whole line.
 
 ## 1.18.0 - 2026-12-30
 
