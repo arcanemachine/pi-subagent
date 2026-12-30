@@ -278,6 +278,8 @@ const INVALID_MODEL_MESSAGE =
   "Invalid model. Provide a non-empty model pattern.";
 const INVALID_THINKING_LEVEL_MESSAGE =
   "Invalid thinking_level. Use one of: off, minimal, low, medium, high, xhigh, max.";
+const NO_AGENT_TYPES_MESSAGE =
+  "No valid sub-agent types are configured. Check `pi-subagent.agents` in settings.";
 const SPAWN_USAGE =
   "Usage: /subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>";
 
@@ -889,6 +891,19 @@ function getConfiguredAgentEntries(
   }
 
   return entries;
+}
+
+/** The agent types as shown to the user by `/subagent list`. */
+function formatAgentTypeList(
+  entries: ReturnType<typeof getConfiguredAgentEntries>,
+): string {
+  const items = entries.map(({ name, profile }) => {
+    const model = profile.model ?? "inherit";
+    const thinkingLevel = profile.thinkingLevel || "inherit";
+    const heading = `${name} · ${model} · thinking: ${thinkingLevel}`;
+    return profile.whenToUse ? `${heading}\n  ${profile.whenToUse}` : heading;
+  });
+  return `Sub-agent types (/subagent spawn:<agent> <task>):\n${items.join("\n")}`;
 }
 
 function getTaskTitle(task: string, maxLength = 80): string {
@@ -3510,6 +3525,7 @@ export default function (pi: ExtensionAPI) {
 
       const baseItems = [
         { value: "fleet", label: "fleet — Open the live sub-agent window" },
+        { value: "list", label: "list — Show the available agent types" },
         { value: "kill", label: "kill <id> — Kill a specific sub-agent" },
         { value: "killall", label: "killall — Kill all sub-agents" },
         {
@@ -3658,6 +3674,16 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
+        case "list": {
+          const entries = getConfiguredAgentEntries(ctx);
+          if (entries.length === 0) {
+            ctx.ui.notify(NO_AGENT_TYPES_MESSAGE, "warning");
+          } else {
+            ctx.ui.notify(formatAgentTypeList(entries), "info");
+          }
+          return;
+        }
+
         case "steer": {
           const targetId = rest[0];
           const text = rest.slice(1).join(" ");
@@ -3741,7 +3767,10 @@ export default function (pi: ExtensionAPI) {
           break;
 
         default:
-          ctx.ui.notify(`${SPAWN_USAGE} | fleet|steer|kill|killall`, "error");
+          ctx.ui.notify(
+            `${SPAWN_USAGE} | fleet|list|steer|kill|killall`,
+            "error",
+          );
       }
     },
   });
@@ -4405,7 +4434,7 @@ export default function (pi: ExtensionAPI) {
           content: [
             {
               type: "text",
-              text: "No valid sub-agent types are configured. Check `pi-subagent.agents` in settings.",
+              text: NO_AGENT_TYPES_MESSAGE,
             },
           ],
           isError: true,

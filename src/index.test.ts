@@ -803,6 +803,100 @@ test("rejects current-session forks without a persisted session or active model"
   }
 });
 
+for (const { name, settings, level, expected } of [
+  {
+    name: "lists configured agent types and the built-in fork",
+    settings: {
+      agents: {
+        worker: {
+          model: "provider/worker",
+          thinkingLevel: "high",
+          whenToUse: "Routine work",
+        },
+        blind: {},
+      },
+    },
+    level: "info",
+    expected:
+      /:\nblind · inherit · thinking: inherit\nworker · provider\/worker · thinking: high\n  Routine work\nfork · provider\/current · thinking: inherit\n  \S/,
+  },
+  {
+    name: "leaves a disabled fork out of the list",
+    settings: {
+      allowForkSubagent: false,
+      agents: { worker: { model: "provider/worker" } },
+    },
+    level: "info",
+    expected: /:\nworker · provider\/worker · thinking: inherit$/,
+  },
+  {
+    name: "lists the default agent type when none are configured",
+    settings: {},
+    level: "info",
+    expected: /:\ndefault · provider\/current · /,
+  },
+  {
+    name: "warns when there are no agent types to list",
+    settings: { allowForkSubagent: false, agents: { broken: "invalid" } },
+    level: "warning",
+    expected: /^No valid sub-agent types are configured/,
+  },
+]) {
+  test(`/subagent list ${name}`, async () => {
+    __test.resetState();
+    const agentDir = createAgentSettingsDir({});
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ "pi-subagent": settings }),
+    );
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const commands: any[] = [];
+    const notifications: Array<{ text: string; level: string }> = [];
+    let sentMessages = 0;
+
+    try {
+      extension({
+        registerTool() {},
+        registerCommand: (name: string, command: any) =>
+          commands.push({ name, command }),
+        registerMessageRenderer() {},
+        on() {},
+        sendMessage: () => sentMessages++,
+        getThinkingLevel: () => "medium",
+      } as any);
+      const { command } = commands.find((entry) => entry.name === "subagent");
+
+      await command.handler("list", {
+        cwd: agentDir,
+        isProjectTrusted: () => true,
+        model: { provider: "provider", id: "current" },
+        ui: {
+          notify: (text: string, notifyLevel: string) =>
+            notifications.push({ text, level: notifyLevel }),
+        },
+      });
+
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0]!.level, level);
+      assert.match(notifications[0]!.text, expected);
+      // The list is only for the user: nothing enters the conversation.
+      assert.equal(sentMessages, 0);
+      assert.ok(
+        command
+          .getArgumentCompletions("li")
+          .some((entry: any) => entry.value === "list"),
+      );
+    } finally {
+      __test.resetState();
+      if (previousAgentDir === undefined)
+        delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("hides and rejects the built-in fork agent when disabled", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({});

@@ -91,6 +91,7 @@ You can also ask Pi to delegate work naturally, for example:
 | ----------------------------------------------------------------------------------------- | ---------------------------------------- |
 | `/subagent`                                                                               | Open the live sub-agent fleet            |
 | `/subagent fleet`                                                                         | Open the same fleet window               |
+| `/subagent list`                                                                          | Show the available agent types           |
 | `/subagent spawn:<agent> [model:<pattern>] [thinking:<level>] [timeout:<seconds>] <task>` | Start a configured or built-in sub-agent |
 | `/subagent steer <id\|all> <guidance>`                                                    | Redirect one or every running sub-agent  |
 | `/subagent kill <id>`                                                                     | Stop one running sub-agent               |
