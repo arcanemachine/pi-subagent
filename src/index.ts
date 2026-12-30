@@ -915,6 +915,11 @@ function formatAgentTypeList(
   return `Sub-agent types (/subagent spawn:<agent> <task>):\n${items.join("\n")}`;
 }
 
+/** Agents may leave out the title or send something else than text. */
+function getAgentTitle(task: string, title: unknown): string {
+  return getTaskTitle(typeof title === "string" && title.trim() ? title : task);
+}
+
 function getTaskTitle(task: string, maxLength = 80): string {
   const firstNonEmptyLine = task
     .split(/\r?\n/)
@@ -2684,7 +2689,11 @@ type ContinueSubAgentResult =
         | "empty_task";
     };
 
-function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
+function continueSubAgent(
+  id: string,
+  task: string,
+  title?: unknown,
+): ContinueSubAgentResult {
   const trimmedTask = task.trim();
   if (!trimmedTask) {
     return { ok: false, reason: "empty_task" };
@@ -2716,7 +2725,7 @@ function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
 
   clearSubAgentTimeout(agent);
   agent.task = trimmedTask;
-  agent.taskTitle = getTaskTitle(trimmedTask);
+  agent.taskTitle = getAgentTitle(trimmedTask, title);
   agent.status = "starting";
   agent.startTime = Date.now();
   agent.endTime = undefined;
@@ -2928,6 +2937,11 @@ function createFleetDataSource(): FleetDataSource {
   };
 }
 
+const TITLE_PARAMETER = {
+  type: "string",
+  description: "Short subject for display (recommended)",
+};
+
 type MessageContent = string | Array<{ type: string; text?: string }>;
 
 type SubagentSpawnPresentation = {
@@ -3023,16 +3037,19 @@ function renderCompactSubagentSpawn(
   details: SubagentSpawnPresentation,
   theme: Theme,
   textColor: ThemeColor,
+  action: "spawned" | "continued" = "spawned",
 ): Component {
   const title = getSubagentSpawnTaskTitle(details);
-  const status = `🤖🚀 Sub-agent ${details.agentId || "?"} spawned`;
+  const emoji = action === "continued" ? "🤖🔁" : "🤖🚀";
+  const status = `${emoji} Sub-agent ${details.agentId || "?"} ${action}`;
   const metadata = ` | [${details.agentType || "unknown"}] ${title}`;
   const text = theme.fg("accent", status) + theme.fg(textColor, metadata);
 
   return {
     render(width: number): string[] {
       const lines = [truncateToWidth(text, width, "...")];
-      const footer = getDefaultSubagentFooter(details);
+      const footer =
+        action === "spawned" ? getDefaultSubagentFooter(details) : undefined;
       if (footer) {
         lines.push(
           "",
@@ -3851,6 +3868,7 @@ export default function (pi: ExtensionAPI) {
           type: "string",
           description: "Self-contained assignment and expected deliverable",
         },
+        title: TITLE_PARAMETER,
         agent: {
           type: "string",
           description: "Agent type from `subagent_list_types` or user",
@@ -3880,6 +3898,7 @@ export default function (pi: ExtensionAPI) {
       toolCallId,
       params: {
         task: string;
+        title?: unknown;
         agent: string;
         timeout_seconds?: number;
         reusable?: boolean;
@@ -4022,6 +4041,7 @@ export default function (pi: ExtensionAPI) {
         preparedFork.systemPromptFile,
       );
       agent.cacheBaseline = preparedFork.cacheBaseline;
+      agent.taskTitle = getAgentTitle(params.task, params.title);
 
       return {
         content: [{ type: "text", text: formatSubagentSpawnMessage(agent) }],
@@ -4074,17 +4094,22 @@ export default function (pi: ExtensionAPI) {
           type: "string",
           description: "Self-contained follow-up and deliverable",
         },
+        title: TITLE_PARAMETER,
       },
       required: ["agent_id", "task"],
     } as any,
     async execute(
       toolCallId,
-      params: { agent_id: string; task: string },
+      params: { agent_id: string; task: string; title?: unknown },
       _signal,
       _onUpdate,
       _ctx,
     ) {
-      const result = continueSubAgent(params.agent_id, params.task);
+      const result = continueSubAgent(
+        params.agent_id,
+        params.task,
+        params.title,
+      );
       if (!result.ok) {
         const message =
           result.reason === "empty_task"
@@ -4143,6 +4168,12 @@ export default function (pi: ExtensionAPI) {
       const text = getSubagentSpawnText(result.content as MessageContent);
       const color: ThemeColor = context.isError ? "error" : "toolOutput";
       if (!expanded) {
+        const details = result.details as
+          | (SubagentSpawnPresentation & { continued?: boolean })
+          | undefined;
+        if (details?.continued && details.taskTitle) {
+          return renderCompactSubagentSpawn(details, theme, color, "continued");
+        }
         const firstLine = text.split("\n")[0] || text;
         return new Text(theme.fg(color, firstLine), 0, 0);
       }

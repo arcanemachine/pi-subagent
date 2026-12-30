@@ -132,6 +132,8 @@ Sub-agents report completion automatically. Pi should never poll for progress or
 
 Reusable agents are advertised on spawn and completion. Use `subagent_continue` only for a direct follow-up to an idle reusable agent's existing task or context; use `subagent_spawn` for new or unrelated work. `subagent_checkin` is requester-initiated: the child reports once via its child-only `subagent_report` tool and continues working; reports without a pending check-in are ignored. Check-in is independent of reuse and unavailable to current-session fork agents or when `tools`/`excludeTools` removes `subagent_report` or `subagent_complete`.
 
+Both `subagent_spawn` and `subagent_continue` accept an optional `title`, a short subject to show instead of the first line of the task.
+
 ## Configuration
 
 The extension reads the `pi-subagent` namespace from Pi's normal settings files:

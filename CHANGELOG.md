@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Agents can give a sub-agent task a short `title`, shown instead of the first line of the task. It is optional.
+- The collapsed line for a continued sub-agent shows its ID, type and title.
+
 ## 1.18.0 - 2026-12-30
 
 - `allowNestedSubagents` now covers the built-in `fork` too: with `true`, forks may spawn and manage their own sub-agents. The default stays `false`, which blocks them as before. The tool set and prompt prefix do not change, so forks still reuse the parent's prompt cache.

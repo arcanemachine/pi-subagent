@@ -514,8 +514,18 @@ export class SubagentFleetComponent implements Component, Focusable {
         width,
       ),
       "",
-      ...this.userMessageLines(agent.task, width),
     );
+    // A title taken from the task would only repeat its first line.
+    if (!agent.task.trimStart().startsWith(agent.taskTitle.slice(0, 77))) {
+      lines.push(
+        fit(
+          this.theme.fg("text", ` ${this.theme.bold(agent.taskTitle)}`),
+          width,
+        ),
+        "",
+      );
+    }
+    lines.push(...this.userMessageLines(agent.task, width));
 
     const appendActivityBlock = (block: string[]) => {
       lines.push("", ...block);

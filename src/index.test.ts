@@ -717,16 +717,86 @@ test("current-session forks are reusable by default and continue in the same chi
     assert.equal(source.getAgent(agentId)?.status, "idle");
     assert.equal(existsSync(forkSource), false);
 
+    assert.equal(spawned.details.taskTitle, "first task");
     const continued = await run("subagent_continue", {
       agent_id: agentId,
       task: "second task",
+      title: "Short subject",
     });
+    assert.equal(continued.details.taskTitle, "Short subject");
+    assert.equal(source.getAgent(agentId)?.taskTitle, "Short subject");
+    assert.ok(!(writes[1] ?? "").includes("Short subject"));
+    const plainTheme = {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    };
+    const continueTool = tools.find(
+      (tool) => tool.name === "subagent_continue",
+    );
+    assert.equal(
+      continueTool
+        .renderResult(continued, { expanded: false }, plainTheme, {})
+        .render(100)[0]
+        .trimEnd(),
+      `🤖🔁 Sub-agent ${agentId} continued | [fork] Short subject`,
+    );
     assert.equal(continued.details.continued, true);
     assert.equal(spawnCalls.length, 3);
     const prompt = JSON.parse(writes[1] ?? "{}").message as string;
     assert.match(prompt, /second task/);
     assert.match(prompt, /as your final response/);
     assert.ok(!prompt.includes("subagent_complete"));
+
+    // The setup reminder belongs to the spawn line only.
+    const footerDetails = {
+      ...continued.details,
+      defaultSubagent: true,
+      showDefaultSubagentFooter: true,
+    };
+    const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
+    const renderLines = (tool: any) =>
+      tool
+        .renderResult(
+          { content: [], details: footerDetails },
+          { expanded: false },
+          plainTheme,
+          {},
+        )
+        .render(100).length;
+    assert.ok(renderLines(spawnTool) > 1);
+    assert.equal(renderLines(continueTool), 1);
+
+    // A continuation without a title does not keep the previous one.
+    emit({ type: "agent_start" });
+    emit({ type: "message_end", message: assistantMessage("second result") });
+    emit({ type: "agent_settled" });
+    const untitled = await run("subagent_continue", {
+      agent_id: agentId,
+      task: "untitled task",
+    });
+    assert.equal(untitled.details.taskTitle, "untitled task");
+
+    // Without a usable title, the task supplies it as before.
+    for (const [title, expected] of [
+      [undefined, "third task"],
+      ["  \n", "third task"],
+      [42, "third task"],
+      ["x".repeat(100), `${"x".repeat(77)}...`],
+    ]) {
+      const titled = await run("subagent_spawn", {
+        task: "third task",
+        agent: "fork",
+        title,
+      });
+      assert.equal(titled.details.taskTitle, expected);
+      assert.equal(titled.details.task, "third task");
+    }
+    for (const name of ["subagent_spawn", "subagent_continue"]) {
+      const { parameters } = tools.find((tool) => tool.name === name);
+      assert.ok(parameters.properties.title);
+      assert.ok(!parameters.required.includes("title"));
+    }
   } finally {
     __test.resetState();
     for (const [key, value] of previousEnv) {
@@ -4806,6 +4876,44 @@ test("fleet action rows wrap and include same-color spacing", () => {
         .every((line) => line.startsWith("  ") && line.endsWith("  ")),
       "wrapped action text should have two columns of side padding",
     );
+  } finally {
+    component.dispose();
+  }
+});
+
+test("fleet shows a title only when it adds to the task", () => {
+  const agent: FleetAgentDetail = {
+    id: "titled-agent",
+    status: "running",
+    taskTitle: "Short subject",
+    task: `Long assignment ${"x".repeat(80)}`,
+    startTime: Date.now() - 1000,
+    activity: [],
+    currentResponsePreview: "",
+  };
+  const component = new SubagentFleetComponent(
+    { terminal: { rows: 24, columns: 140 }, requestRender() {} } as never,
+    {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => `<b>${text}</b>`,
+    } as never,
+    {
+      listAgents: () => [agent],
+      getAgent: () => agent,
+      steer: () => ({ ok: true, message: "" }),
+      remove: () => ({ ok: true, message: "" }),
+      removeAllFinished: () => ({ ok: true, message: "" }),
+      stop: () => ({ ok: true, message: "" }),
+      stopAllRunning: () => ({ ok: true, message: "" }),
+    },
+    () => {},
+    60_000,
+  );
+  try {
+    assert.match(component.render(140).join("\n"), /<b>Short subject<\/b>/);
+    agent.taskTitle = `${agent.task.slice(0, 77)}...`;
+    assert.doesNotMatch(component.render(140).join("\n"), /<b>Long assignment/);
   } finally {
     component.dispose();
   }
