@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.17.0 - 2026-12-30
+
+- Add `/subagent list`, which shows the available agent types with their model, thinking level and when to use them. Only you see the list; the model does not.
+
 ## 1.16.0 - 2026-12-29
 
 - Keep sub-agents reusable by default, including the built-in `fork`: after a successful run they stay `idle` for direct follow-ups, up to `maxIdleSubagents`. Set `reusable: false` on an agent type, or pass it to `subagent_spawn`, for one-shot runs; a spawn's `false` now also applies to types configured with `true`. Types with a string `fork` stay one-shot.
