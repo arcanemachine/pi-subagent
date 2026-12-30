@@ -129,6 +129,12 @@ interface SubAgent {
   checkinSupported?: boolean;
   /** Without `subagent_complete`, the deliverable is the final response. */
   completesByResponse?: boolean;
+  /** Whether a current-session fork may spawn its own agents, fixed at spawn. */
+  forkMayNest?: boolean;
+  /** The child reports that agents it spawned are still running. */
+  hasRunningNestedAgents?: boolean;
+  /** The child ended its turn to wait for the agents it spawned. */
+  waitingForNestedAgents?: boolean;
   pendingCheckin?: boolean;
   pendingCheckinRequestId?: string;
   completionDelivered?: boolean;
@@ -291,6 +297,7 @@ const SUBAGENT_PARENT_GUIDANCE =
 
 let spawnProcess: typeof spawn = spawn;
 
+const SUBAGENT_STATUS_KEY = "subagent";
 const SUBAGENT_COMPLETION_INSTRUCTIONS = `Stay strictly in scope. If too large, finish the highest-value slice and note what remains.
 
 When done or blocked, call \`subagent_complete\` with the full deliverable for the parent in \`result\` as your final action (retry if it errors). Include evidence, changed files, commands, or open questions only when relevant; skip process narration. If that tool is unavailable, return the deliverable as your final response.`;
@@ -298,12 +305,14 @@ const FORKED_SUBAGENT_INTRO = `You are a parallel fork of the parent assistant. 
 
 Complete only this assignment:`;
 const FORKED_SUBAGENT_GUIDANCE = `Honor applicable user constraints from the transcript. You cannot use subagent tools. Only call tools the assignment requires.`;
+const FORKED_NESTING_SUBAGENT_GUIDANCE = `Honor applicable user constraints from the transcript. You may use subagent tools, but only on agents you spawn yourself: the parent's agents are out of reach, and your agent IDs start over. To wait for your agents, end your turn; your response after the last one finishes is the deliverable. Only call tools the assignment requires.`;
 const FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS = `Stay strictly in scope. If too large, finish the highest-value slice and note what remains.
 
 When done or blocked, return the full deliverable for the parent as your final response. Include evidence, changed files, commands, or open questions only when relevant; skip process narration.`;
 const CONTINUED_SUBAGENT_INTRO = `Complete only this follow-up (your prior transcript is context; do not repeat finished work):`;
 const CONTINUED_SUBAGENT_COMPLETION = `Honor applicable user constraints. When done or blocked, call \`subagent_complete\` with the full deliverable for the parent.`;
 const CONTINUED_FORK_SUBAGENT_COMPLETION = `Honor applicable user constraints (subagent tools remain unavailable). When done or blocked, return the full deliverable for the parent as your final response.`;
+const CONTINUED_NESTING_FORK_SUBAGENT_COMPLETION = `Honor applicable user constraints (the same rules for subagent tools apply). When done or blocked, return the full deliverable for the parent as your final response.`;
 const FORK_SESSION_AFFINITY_HEADERS = new Set([
   "x-opencode-session",
   "x-session-affinity",
@@ -923,17 +932,28 @@ function formatSubagentPrompt(task: string, extraContext?: string): string {
   return `${formatTaskWithContext(task, extraContext)}\n\n${SUBAGENT_COMPLETION_INSTRUCTIONS}`;
 }
 
-function formatForkSubagentPrompt(task: string, extraContext?: string): string {
-  return `${FORKED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${FORKED_SUBAGENT_GUIDANCE}\n\n${FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS}`;
+function formatForkSubagentPrompt(
+  task: string,
+  extraContext?: string,
+  mayNest = false,
+): string {
+  const guidance = mayNest
+    ? FORKED_NESTING_SUBAGENT_GUIDANCE
+    : FORKED_SUBAGENT_GUIDANCE;
+  return `${FORKED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${guidance}\n\n${FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS}`;
 }
 
 function formatContinuedSubagentPrompt(
   task: string,
   extraContext?: string,
   completesByResponse = false,
+  forkMayNest = false,
 ): string {
+  const forkCompletion = forkMayNest
+    ? CONTINUED_NESTING_FORK_SUBAGENT_COMPLETION
+    : CONTINUED_FORK_SUBAGENT_COMPLETION;
   const completion = completesByResponse
-    ? CONTINUED_FORK_SUBAGENT_COMPLETION
+    ? forkCompletion
     : CONTINUED_SUBAGENT_COMPLETION;
   return `${CONTINUED_SUBAGENT_INTRO}\n\n${formatTaskWithContext(task, extraContext)}\n\n${completion}`;
 }
@@ -1667,7 +1687,17 @@ function handleSubAgentEvent(
     return;
   }
 
+  if (
+    event.type === "extension_ui_request" &&
+    event.method === "setStatus" &&
+    event.statusKey === SUBAGENT_STATUS_KEY
+  ) {
+    agent.hasRunningNestedAgents = !!event.statusText;
+    return;
+  }
+
   if (event.type === "agent_start") {
+    agent.waitingForNestedAgents = false;
     transitionAgentStatus(agent, "running", "started");
     return;
   }
@@ -1812,6 +1842,18 @@ function handleSubAgentEvent(
   }
 
   if (event.type === "agent_settled") {
+    // The completion of its own agent starts the child's next turn, so this
+    // response is not the result yet. Past the time budget it is.
+    if (
+      agent.hasRunningNestedAgents &&
+      !agent.completionResult &&
+      !agent.timeoutNotified &&
+      agent.lastAssistantStopReason === "stop"
+    ) {
+      agent.waitingForNestedAgents = true;
+      agent.lastAction = "waiting for its own sub-agents";
+      return;
+    }
     settleSubAgent(agent, "finished");
     return;
   }
@@ -1831,7 +1873,7 @@ function handleSubAgentEvent(
     );
     if (
       event.success === false &&
-      command === "steer" &&
+      (command === "steer" || command === "prompt") &&
       typeof event.id === "string" &&
       agent.pendingCheckinRequestId === event.id
     ) {
@@ -2066,8 +2108,15 @@ function spawnSubAgent(
     // Preserve the parent's child/recursion flags so the forked child registers
     // exactly the same extension tools and keeps the cached prompt prefix.
     childEnv.PI_SUBAGENT_FORK_CHILD = "1";
+    if (allowNestedSubagents) {
+      childEnv.PI_SUBAGENT_FORK_MAY_NEST = "1";
+    } else {
+      delete childEnv.PI_SUBAGENT_FORK_MAY_NEST;
+    }
     if (preservesForkIdentity && forkParentSessionId) {
-      childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID = forkParentSessionId;
+      // A same-model fork already sends its parent's ID, so its own forks do too.
+      childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID =
+        process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID || forkParentSessionId;
     } else {
       delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
     }
@@ -2078,6 +2127,7 @@ function spawnSubAgent(
     }
   } else {
     delete childEnv.PI_SUBAGENT_FORK_CHILD;
+    delete childEnv.PI_SUBAGENT_FORK_MAY_NEST;
     delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
     delete childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
     childEnv.PI_SUBAGENT_CHILD = "1";
@@ -2122,6 +2172,7 @@ function spawnSubAgent(
     forkSourceCleanup: forkCleanup,
     bridgeStateFailureCleanup: seededBridgeState?.cleanup,
     completesByResponse,
+    forkMayNest: forkCurrent && allowNestedSubagents,
     checkinSupported:
       !forkCurrent &&
       isToolAvailable("subagent_report", tools, excludeTools) &&
@@ -2219,7 +2270,7 @@ function spawnSubAgent(
   const prompt = JSON.stringify({
     type: "prompt",
     message: completesByResponse
-      ? formatForkSubagentPrompt(task, extraContext)
+      ? formatForkSubagentPrompt(task, extraContext, agent.forkMayNest)
       : formatSubagentPrompt(task, extraContext),
   });
   proc.stdin?.write(prompt + "\n");
@@ -2390,7 +2441,7 @@ function syncSubAgentStatus() {
 
   const status = getActiveAgentCount() === 0 ? undefined : getStatusText();
   try {
-    ctx.ui.setStatus("subagent", status);
+    ctx.ui.setStatus(SUBAGENT_STATUS_KEY, status);
   } catch (error) {
     if (currentCtx === ctx && isStaleContextError(error)) {
       currentCtx = null;
@@ -2555,9 +2606,13 @@ function steerSubAgent(
   }
 
   const requestId = `steer-${id}-${Date.now()}`;
+  // Pi only queues a `steer` while the child is between turns, and a queued
+  // message keeps the completion of its own agent from starting the next one.
   const steer = JSON.stringify({
     id: requestId,
-    type: "steer",
+    ...(agent.waitingForNestedAgents
+      ? { type: "prompt", streamingBehavior: "steer" }
+      : { type: "steer" }),
     message: trimmed,
   });
 
@@ -2692,6 +2747,7 @@ function continueSubAgent(id: string, task: string): ContinueSubAgentResult {
       trimmedTask,
       agent.extraContext,
       agent.completesByResponse,
+      agent.forkMayNest,
     ),
   });
   agent.process.stdin.write(prompt + "\n");
@@ -3357,7 +3413,10 @@ export default function (pi: ExtensionAPI) {
     return;
   }
 
-  if (isTruthyEnv(process.env.PI_SUBAGENT_FORK_CHILD)) {
+  if (
+    isTruthyEnv(process.env.PI_SUBAGENT_FORK_CHILD) &&
+    !isTruthyEnv(process.env.PI_SUBAGENT_FORK_MAY_NEST)
+  ) {
     pi.on("tool_call", async (event) => {
       if (
         event.toolName.startsWith("subagent_") &&

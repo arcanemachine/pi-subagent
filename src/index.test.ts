@@ -6059,6 +6059,224 @@ test("forked child registers before_agent_start to preserve inherited system pro
   }
 });
 
+const FORK_ENV_KEYS = [
+  "PI_CODING_AGENT_DIR",
+  "PI_SUBAGENT_CHILD",
+  "PI_SUBAGENT_DISABLE_RECURSION",
+  "PI_SUBAGENT_FORK_CHILD",
+  "PI_SUBAGENT_FORK_MAY_NEST",
+  "PI_SUBAGENT_FORK_PARENT_SESSION_ID",
+  "PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE",
+  "PI_SUBAGENT_KEEP_ALIVE",
+];
+
+/** Run with a clean fork environment and the given `pi-subagent` settings. */
+async function withForkEnvironment(
+  settings: Record<string, unknown>,
+  run: (directories: { agentDir: string; cwd: string }) => Promise<void>,
+) {
+  __test.resetState();
+  const previousEnv = FORK_ENV_KEYS.map(
+    (key) => [key, process.env[key]] as const,
+  );
+  for (const key of FORK_ENV_KEYS) delete process.env[key];
+  const agentDir = createAgentSettingsDir({ "pi-subagent": settings });
+  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-nesting-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    await run({ agentDir, cwd });
+  } finally {
+    __test.resetState();
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+for (const allowNestedSubagents of [true, false, undefined]) {
+  test(`forks ${allowNestedSubagents ? "may" : "may not"} use subagent tools with allowNestedSubagents ${allowNestedSubagents ?? "unset"}`, () =>
+    withForkEnvironment(
+      allowNestedSubagents === undefined ? {} : { allowNestedSubagents },
+      async (directories) => {
+        const parent = createBridgeForkHarness({
+          ...directories,
+          provider: "provider",
+        });
+        await parent.spawnTool.execute(
+          "call",
+          { task: "inspect", agent: "fork" },
+          undefined,
+          undefined,
+          parent.ctx,
+        );
+        const { env } = parent.spawnCalls[0]!.options;
+        const prompt = JSON.parse(parent.procs[0]!.writes[0]!).message;
+
+        // The assignment tells the fork what it may do.
+        assert.equal(
+          prompt.includes("You cannot use subagent tools"),
+          !allowNestedSubagents,
+        );
+        assert.equal(
+          prompt.includes("You may use subagent tools"),
+          !!allowNestedSubagents,
+        );
+
+        // Load the extension as the fork does, in the environment it was given.
+        for (const key of FORK_ENV_KEYS) {
+          if (env[key] === undefined) delete process.env[key];
+          else process.env[key] = env[key];
+        }
+        const toolNames: string[] = [];
+        const toolCallHandlers: Array<(event: any) => Promise<any>> = [];
+        extension({
+          registerTool: (tool: any) => toolNames.push(tool.name),
+          registerCommand() {},
+          registerMessageRenderer() {},
+          on: (event: string, handler: any) => {
+            if (event === "tool_call") toolCallHandlers.push(handler);
+          },
+          sendMessage() {},
+          getThinkingLevel: () => "high",
+        } as any);
+
+        const blocked = [];
+        for (const toolName of toolNames) {
+          for (const handler of toolCallHandlers) {
+            if ((await handler({ toolName }))?.block) blocked.push(toolName);
+          }
+        }
+        assert.ok(toolNames.includes("subagent_spawn"));
+        assert.deepEqual(blocked, allowNestedSubagents ? [] : toolNames);
+      },
+    ));
+}
+
+test("a fork's own same-model forks keep the first parent's cache affinity", () =>
+  withForkEnvironment({ allowNestedSubagents: true }, async (directories) => {
+    process.env.PI_SUBAGENT_FORK_CHILD = "1";
+    process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID = "first-parent";
+    const fork = createBridgeForkHarness({
+      ...directories,
+      provider: "provider",
+      parentSessionId: "fork-session",
+    });
+
+    await fork.spawnTool.execute(
+      "call",
+      { task: "inspect", agent: "fork" },
+      undefined,
+      undefined,
+      fork.ctx,
+    );
+
+    assert.equal(
+      fork.spawnCalls[0]!.options.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID,
+      "first-parent",
+    );
+  }));
+
+function reportNestedAgents(
+  agent: ReturnType<typeof __test.addMockAgent>,
+  statusText?: string,
+) {
+  __test.handleSubAgentEvent(agent, {
+    type: "extension_ui_request",
+    method: "setStatus",
+    statusKey: "subagent",
+    statusText,
+  });
+}
+
+test("waits for a child's own agents before taking its response as the result", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const agent = __test.addMockAgent("nesting");
+
+  // The child ends its turn while an agent it spawned still runs.
+  reportNestedAgents(agent, "Active subagents: 1");
+  settleAgentResult(agent, "Waiting for my agent.");
+  assert.equal(agent.status, "running");
+  assert.equal(sent.length, 0);
+
+  // Its agent finishes, which starts the turn with the real result.
+  reportNestedAgents(agent);
+  __test.handleSubAgentEvent(agent, { type: "agent_start" });
+  settleAgentResult(agent, "the deliverable");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.details?.result, "the deliverable");
+  __test.resetState();
+});
+
+test("does not wait for a child's own agents after an error or past the time budget", () => {
+  for (const { stopReason, timeoutNotified, status } of [
+    { stopReason: "error", timeoutNotified: false, status: "error" },
+    { stopReason: "stop", timeoutNotified: true, status: "completed" },
+  ] as const) {
+    __test.resetState();
+    const sent = captureCompletions();
+    const agent = __test.addMockAgent("nesting", { timeoutNotified });
+
+    reportNestedAgents(agent, "Active subagents: 1");
+    __test.handleSubAgentEvent(agent, {
+      type: "message_end",
+      message: assistantMessage("text", stopReason),
+    });
+    __test.handleSubAgentEvent(agent, { type: "agent_settled" });
+
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]?.details?.status, status);
+  }
+  __test.resetState();
+});
+
+test("steering a child that waits for its own agents starts a turn", () =>
+  withForkEnvironment({ allowNestedSubagents: true }, async (directories) => {
+    const parent = createBridgeForkHarness({
+      ...directories,
+      provider: "provider",
+    });
+    await parent.spawnTool.execute(
+      "call",
+      { task: "inspect", agent: "fork" },
+      undefined,
+      undefined,
+      parent.ctx,
+    );
+    const { proc, writes } = parent.procs[0]!;
+    const { command } = parent.commands.find(
+      ({ name }) => name === "subagent",
+    )!;
+    const emit = (event: Record<string, unknown>) =>
+      proc.stdout!.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+    const steer = async () => {
+      await command.handler("steer 1 hurry up", parent.ctx);
+      return JSON.parse(writes[writes.length - 1]!);
+    };
+
+    emit({ type: "agent_start" });
+    assert.equal((await steer()).type, "steer");
+
+    emit({
+      type: "extension_ui_request",
+      method: "setStatus",
+      statusKey: "subagent",
+      statusText: "Active subagents: 1",
+    });
+    emit({ type: "message_end", message: assistantMessage("Waiting.") });
+    emit({ type: "agent_settled" });
+    const whileWaiting = await steer();
+    assert.equal(whileWaiting.type, "prompt");
+    assert.equal(whileWaiting.streamingBehavior, "steer");
+    assert.equal(whileWaiting.message, "hurry up");
+
+    emit({ type: "agent_start" });
+    assert.equal((await steer()).type, "steer");
+  }));
+
 test("fork spawn overrides pass model and thinking level to the child", async () => {
   __test.resetState();
   const agentDir = createAgentSettingsDir({

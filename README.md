@@ -162,7 +162,7 @@ Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`
 
 The built-in `fork` agent type starts the child from the current session's active branch and inherits the session's model and thinking level. It is enabled by default; set `allowForkSubagent` to `false` to hide and disable it. The current session must be persisted to disk; ephemeral `--no-session` sessions, and sessions not yet persisted, cannot be forked.
 
-To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a fork on the parent's current model starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response and cannot spawn or manage sub-agents or use subagent tools.
+To preserve the parent's prompt cache and provider routing affinity on the child's first turn, a fork on the parent's current model starts with the same prompt and tool set as the parent and reuses the parent's provider session-affinity headers (including OpenCode's `x-opencode-session`) and `prompt_cache_key` when they match the child session ID. If the fork is requested mid-turn, any unfinished trailing assistant tool-call message is left out of the fork point. Forked children are framed as the same assistant forked into a parallel branch, with the inherited transcript as background context only. They submit their deliverable as a normal final response. By default they cannot spawn or manage sub-agents or use subagent tools; `allowNestedSubagents` lets them. The tools stay listed either way, so the setting does not affect the prompt cache.
 
 `fork` accepts optional per-spawn model and thinking-level overrides in both the command (`model:<pattern>`, `thinking:<level>`) and `subagent_spawn` (`model`, `thinking_level`). The model pattern uses Pi's `--model` syntax and is resolved by the child Pi process, including the optional `:<thinking>` suffix (an explicit `thinking`/`thinking_level` wins over the suffix). When neither is given, the fork inherits the parent's current model and thinking level; Pi is told to keep it that way unless there is a good reason, such as you asking. A fork on another model cannot reuse the parent's prompt cache or session-affinity setup, and its history must fit the new model's context window; a thinking-level-only change keeps the same-model cache setup.
 
@@ -183,7 +183,7 @@ Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block spe
 | `maxActiveSubagents`        | Unlimited | Reject new spawns after the configured concurrency limit is reached                           |
 | `maxIdleSubagents`          | `3`       | Keep at most this many idle reusable agents; close least recently used first (`0` keeps none) |
 | `defaultTimeoutSeconds`     | `600`     | Give each child a default time budget and ask it to wrap up when reached                      |
-| `allowNestedSubagents`      | `false`   | Allow spawned children to use this extension's own sub-agent tools                            |
+| `allowNestedSubagents`      | `false`   | Allow spawned children, forks included, to use this extension's own sub-agent tools           |
 | `allowForkSubagent`         | `true`    | Enable the built-in `fork` current-session sub-agent type                                     |
 | `hideDefaultSubagentFooter` | `false`   | Hide the reminder shown below default-agent spawn messages                                    |
 
@@ -193,7 +193,7 @@ When the built-in `default` type is active, spawn messages show a short reminder
 
 `defaultTimeoutSeconds` is a finishing budget, not a hard process kill. The extension warns the child as the deadline approaches and asks it to submit its best available result when time expires. Use `subagent_kill` when a child must be stopped immediately. A spawn can override the budget with `timeout_seconds` in the tool or `timeout:<seconds>` in the command.
 
-Nested sub-agents are disabled by default to prevent unplanned recursive fan-out. Enable them only when you explicitly want children to delegate further work.
+Nested sub-agents are disabled by default to prevent unplanned recursive fan-out. Set `allowNestedSubagents` to `true` only when you explicitly want children, including current-session forks, to delegate further work. The setting is read when a child is spawned. Each child manages only the agents it spawned itself, and limits such as `maxActiveSubagents` count per session, not across levels. A child that ends its turn while its own agents still run is not finished: its result is the response after they are done, or the one it gives when its time budget runs out. Stopping a child stops its agents too.
 
 ## Completion and lifecycle
 

@@ -16,7 +16,7 @@ npm run build
 npm pack --dry-run
 ```
 
-Inside a sub-agent, unset the inherited variables or many tests fail: `env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_DISABLE_RECURSION -u PI_SUBAGENT_FORK_CHILD -u PI_SUBAGENT_FORK_PARENT_SESSION_ID -u PI_SUBAGENT_KEEP_ALIVE npm run test`.
+Inside a sub-agent, unset the inherited variables or many tests fail: `env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_DISABLE_RECURSION -u PI_SUBAGENT_FORK_CHILD -u PI_SUBAGENT_FORK_MAY_NEST -u PI_SUBAGENT_FORK_PARENT_SESSION_ID -u PI_SUBAGENT_KEEP_ALIVE npm run test`.
 
 ## Commit Style
 
@@ -29,7 +29,8 @@ Match existing commits:
 ## Critical Implementation Notes
 
 - Sub-agents run via `pi --mode rpc` with `--no-session` or `--fork`
-- Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key` (only when the fork runs on the parent's model), and block `subagent_*` calls except `subagent_complete` without changing the tool set
+- Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key` (only when the fork runs on the parent's model), and block `subagent_*` calls except `subagent_complete` without changing the tool set, unless `allowNestedSubagents` is on. The parent decides that at spawn (`PI_SUBAGENT_FORK_MAY_NEST` and the wording of the assignment), since the child may not trust the project's settings
+- A child's `subagent` status, sent over RPC, tells the parent that the child's own agents still run. Until they finish, `agent_settled` does not count as completion. Steer such a waiting child with `prompt`: Pi only queues a `steer` between turns, and a queued message stops the nested completion from starting the next turn
 - Same-model `claude-bridge` forks also copy the bridge's saved session state to the child's session ID and pass on the parent's exact system prompt. This depends on the bridge's private file format: if it changes, forks still run but miss the cache on their first request
 - While the parent is idle, `ctx.getSystemPrompt()` lacks the text extensions add per run, so forks use the prompt saved at `agent_end`. After a restart or `/reload` there is none until the first run, and an idle fork then misses the cache
 - `agy` forks always start uncached. Giving the child a copy of the parent's `agy` conversation (its SQLite file under a new ID, plus a resume record) does resume it, but still reads nothing from the cache, so it is not worth building
