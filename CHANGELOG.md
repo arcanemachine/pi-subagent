@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.19.0 - 2026-12-30
 
 - Agents can give a sub-agent task a short `title`, shown instead of the first line of the task. It is optional.
 - The collapsed line for a continued sub-agent shows its ID, type and title.
