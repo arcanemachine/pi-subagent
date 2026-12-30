@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.18.0 - 2026-12-30
+
+- `allowNestedSubagents` now covers the built-in `fork` too: with `true`, forks may spawn and manage their own sub-agents. The default stays `false`, which blocks them as before. The tool set and prompt prefix do not change, so forks still reuse the parent's prompt cache.
+- Wait for a child's own sub-agents before reporting the child as finished. A child that ended its turn to wait for them was reported as complete with that interim response, which also affected ordinary nested children.
+- Steering a child that waits for its own sub-agents wakes it instead of leaving it stuck.
+
 ## 1.17.0 - 2026-12-30
 
 - Add `/subagent list`, which shows the available agent types with their model, thinking level and when to use them. Only you see the list; the model does not.
