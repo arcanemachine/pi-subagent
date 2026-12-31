@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add `extraArgs` to agent types: more command-line arguments for the child's Pi, such as flags of other extensions.
+- Show how large a sub-agent's context is when it finishes and in its progress reports, such as "150k tokens of context".
+
 ## 1.20.2 - 2026-12-31
 
 - Use two text colors instead of four on sub-agent messages, and drop the dim gray that was hard to read. Red and yellow now appear only for a sub-agent that failed or was interrupted.

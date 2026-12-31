@@ -2045,6 +2045,52 @@ test("formatContextTokens formats zero-padded millions", () => {
   assert.equal(__test.formatContextTokens(0), undefined);
 });
 
+test("completions and check-ins show the size of the context", () => {
+  __test.resetState();
+  const sent = captureCompletions();
+  const report = (agent: any): void => {
+    __test.handleSubAgentEvent(agent, {
+      type: "tool_execution_end",
+      toolName: "subagent_report",
+      result: { details: { result: "halfway" } },
+    });
+  };
+
+  const agent = __test.addMockAgent("T-size", {
+    contextTokens: 151_200,
+    pendingCheckin: true,
+    taskTitle: "Title",
+  });
+  report(agent);
+  __test.settleSubAgent(agent, "finished");
+  assert.equal(sent[1]!.details?.contextTokens, 151_200);
+  const unknown = __test.addMockAgent("T-no-size", {
+    contextTokens: 180_000,
+    pendingCheckin: true,
+  });
+  // A canceled compaction changes nothing, a finished one makes it unknown.
+  __test.handleSubAgentEvent(unknown, { type: "compaction_end" });
+  assert.equal(unknown.contextTokens, 180_000);
+  __test.handleSubAgentEvent(unknown, { type: "compaction_end", result: {} });
+  report(unknown);
+  unknown.contextTokens = 180_000;
+  __test.handleSubAgentEvent(unknown, {
+    type: "entry_appended",
+    entry: { type: "context_edit" },
+  });
+  assert.equal(unknown.contextTokens, undefined);
+
+  assert.match(
+    sent[0]!.content,
+    /^🤖📣 Sub-agent T-size check-in, 151k tokens of context \| \[/,
+  );
+  assert.match(
+    sent[1]!.content,
+    /^\S+ Sub-agent T-size \S+ in \d+s, 151k tokens of context \| \[/,
+  );
+  assert.match(sent[2]!.content, /^🤖📣 Sub-agent T-no-size check-in \| \[/);
+});
+
 test("process failures do not suggest changing task scope", () => {
   __test.resetState();
   const sent = captureCompletions();
@@ -3373,6 +3419,22 @@ test("subagent_checkin tool reports request and failures", async () => {
     );
     const expanded = renderer(message, { expanded: true }, theme);
     assert.ok(expanded.render(120).join("\n").includes("progress report"));
+    const collapsedLine = (details: object): string =>
+      renderer(
+        { content: "", details: { agentId: "7", ...details } },
+        { expanded: false },
+        theme,
+      )
+        .render(120)
+        .join("\n");
+    assert.match(
+      collapsedLine({ kind: "checkin", contextTokens: 50_000 }),
+      /check-in, 50k tokens of context \| /,
+    );
+    assert.match(
+      collapsedLine({ durationSec: 22, contextTokens: 50_000 }),
+      /completed in 22s, 50k tokens of context \| /,
+    );
   } finally {
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
@@ -3471,6 +3533,14 @@ test("rejects invalid tool restriction configuration", () => {
       config: { excludeTools: [" "] },
       error: /"excludeTools" entries must be non-empty strings/,
     },
+    {
+      config: { extraArgs: "--flag" },
+      error: /"extraArgs" must be an array of non-empty strings/,
+    },
+    {
+      config: { extraArgs: ["--flag", ""] },
+      error: /"extraArgs" must be an array of non-empty strings/,
+    },
   ];
   try {
     for (const { config, error } of badConfigs) {
@@ -3500,7 +3570,11 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
       tools: ["read", "grep", "web_search"],
       excludeTools: ["bash", "edit", "write"],
     },
-    worker: { model: "provider/worker", reusable: false },
+    worker: {
+      model: "provider/worker",
+      reusable: false,
+      extraArgs: ["--flag", "-e", "a b", "-e", "c"],
+    },
   });
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousKeepAlive = process.env.PI_SUBAGENT_KEEP_ALIVE;
@@ -3594,6 +3668,15 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
     assert.equal(spawnCalls[1]?.env?.PI_SUBAGENT_KEEP_ALIVE, undefined);
     assert.ok(!spawnCalls[1]?.args.includes("--tools"));
     assert.ok(!spawnCalls[1]?.args.includes("--exclude-tools"));
+    assert.deepEqual(spawnCalls[1]?.args.slice(-5), [
+      "--flag",
+      "-e",
+      "a b",
+      "-e",
+      "c",
+    ]);
+    assert.ok(!spawnCalls[0]?.args.includes("--flag"));
+    assert.match(listed.content[0].text, /extraArgs: --flag -e a b -e c/);
   } finally {
     __test.resetState();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

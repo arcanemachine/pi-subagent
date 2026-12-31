@@ -170,6 +170,7 @@ Each entry under `agents` defines one agent type:
 | `reusable`      | No       | Keep successful runs alive as idle (default `true`); `false` makes every run one-shot               |
 | `tools`         | No       | Tool allowlist passed to Pi's `--tools` flag (names, patterns, or `+`/`-` entries)                  |
 | `excludeTools`  | No       | Tool denylist passed to Pi's `--exclude-tools` flag (names or patterns)                             |
+| `extraArgs`     | No       | More command-line arguments for the child's Pi, such as flags of your other extensions              |
 
 Supported thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Pi may clamp a level that the selected model does not support.
 
@@ -188,6 +189,8 @@ A string `fork` follows Pi's native `--fork` behavior. Relative paths are resolv
 Agents are reusable by default. Set `reusable` to `false` on an agent type to forbid reuse, or let `subagent_spawn` pass `reusable: false` for a single one-shot run. Reusable agents stay alive as `idle` after a successful completion and accept follow-up tasks through `subagent_continue` or the fleet panel. Their initial prompt does not mention reuse; continuation prompts tell them the earlier transcript is context for a follow-up task. Idle agents do not count toward `maxActiveSubagents`; at most `maxIdleSubagents` (default `3`) are kept, closing the least recently used ones when exceeded (`0` makes every agent one-shot). Closed agents remain in finished fleet history with their result, and `subagent_continue` tells you to spawn a new agent. Idle agents are stopped when the parent session ends.
 
 Use `tools` to restrict an agent to an allowlist, or `excludeTools` to block specific tools. These map to Pi's `--tools` and `--exclude-tools` flags, so patterns such as `mcp__*` and `+name`/`-name` modifiers work the same way. An allowlist keeps MCP tools unless an entry starts with `mcp__`; use `excludeTools` to block all MCP tools. Restrictions apply to ordinary agents and string-`fork` profiles; the built-in `fork` keeps the parent's tool set to preserve its prompt-cache prefix. If `subagent_complete` is excluded, the child falls back to its final assistant response.
+
+Use `extraArgs` to start an agent type with more Pi arguments, each as its own string. For example, with [pi-supercompact](https://github.com/arcanemachine/pi-supercompact), `"extraArgs": ["--supercompact-agent-allow"]` lets the agent compact its own context. They come last, are passed on as they are, and do not apply to the built-in `fork`.
 
 ### Runtime controls
 

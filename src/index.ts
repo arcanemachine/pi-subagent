@@ -239,6 +239,7 @@ type SubagentProfile = {
   reusable?: boolean;
   tools?: string[];
   excludeTools?: string[];
+  extraArgs?: string[];
 };
 
 type ForkOverride = {
@@ -276,6 +277,7 @@ const AGENT_PROFILE_KEYS = new Set([
   "reusable",
   "tools",
   "excludeTools",
+  "extraArgs",
 ]);
 
 const BUILT_IN_FORK_AGENT_NAME = "fork";
@@ -425,6 +427,24 @@ function rejectUnknownConfigKeys(
   }
 }
 
+/** Kept as they are: a repeated argument or the order can matter. */
+function normalizeExtraArgs(
+  raw: unknown,
+  agentName: string,
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    !Array.isArray(raw) ||
+    raw.some((value) => typeof value !== "string" || !value.trim())
+  ) {
+    throw new Error(
+      `Invalid pi-subagent configuration for agent "${agentName}": ` +
+        `"extraArgs" must be an array of non-empty strings.`,
+    );
+  }
+  return raw.length > 0 ? raw : undefined;
+}
+
 function normalizeToolList(
   raw: unknown,
   field: "tools" | "excludeTools",
@@ -566,6 +586,7 @@ function buildSubAgentArgs(
   sessionId: string = randomUUID(),
   sessionDir?: string,
   name = "",
+  extraArgs: string[] = [],
 ): string[] {
   // A leading dash would be read as another option.
   const sessionName = name.replace(/^[-\s]+/, "");
@@ -588,6 +609,7 @@ function buildSubAgentArgs(
   if (excludeTools?.length) {
     args.push("--exclude-tools", excludeTools.join(","));
   }
+  args.push(...extraArgs);
   return args;
 }
 
@@ -683,6 +705,7 @@ function getPiSubagentSettings(
       "excludeTools",
       agentName,
     );
+    const extraArgs = normalizeExtraArgs(agentConfig.extraArgs, agentName);
 
     const thinkingLevel = normalizeThinkingLevel(agentConfig.thinkingLevel);
     const whenToUse =
@@ -702,6 +725,7 @@ function getPiSubagentSettings(
       ...(fork ? { fork } : reusable !== undefined ? { reusable } : {}),
       ...(tools ? { tools } : {}),
       ...(excludeTools ? { excludeTools: excludeTools } : {}),
+      ...(extraArgs ? { extraArgs } : {}),
     };
   }
 
@@ -1159,6 +1183,12 @@ function formatContextTokens(tokens: number | undefined): string | undefined {
   return `${(tokens / 1_000_000).toFixed(3)}Mt`;
 }
 
+/** Such as ", 150k tokens of context", if it is known. */
+function contextSizeSuffix(tokens: number | undefined): string {
+  if (!tokens) return "";
+  return `, ${Math.max(1, Math.round(tokens / 1000))}k tokens of context`;
+}
+
 function isAgentFinished(agent: SubAgent): boolean {
   return (
     agent.status === "completed" ||
@@ -1526,7 +1556,7 @@ function notifyAgentCompletion(
       : "";
 
   const delivered = dispatchCompletionMessage(
-    `${statusEmoji} Sub-agent ${agent.id} ${statusText} in ${durationSec}s` +
+    `${statusEmoji} Sub-agent ${agent.id} ${statusText} in ${durationSec}s${contextSizeSuffix(agent.contextTokens)}` +
       ` | [${agent.agentType || "unknown"}] ${agent.taskTitle}${exitText}` +
       failureBlock +
       resultBlock +
@@ -1540,6 +1570,7 @@ function notifyAgentCompletion(
       thinkingLevel: agent.thinkingLevel,
       reusable: !!agent.reusable,
       durationSec,
+      contextTokens: agent.contextTokens,
       exitCode: agent.exitCode,
       timedOut: !!agent.timeoutNotified,
       timeoutSeconds: agent.timeoutSeconds,
@@ -1566,12 +1597,13 @@ function notifyAgentCompletion(
 
 function notifyAgentCheckin(agent: SubAgent, report: string): void {
   dispatchCompletionMessage(
-    `🤖📣 Sub-agent ${agent.id} check-in | [${agent.agentType || "unknown"}] ${agent.taskTitle}\n\n${report}`,
+    `🤖📣 Sub-agent ${agent.id} check-in${contextSizeSuffix(agent.contextTokens)} | [${agent.agentType || "unknown"}] ${agent.taskTitle}\n\n${report}`,
     {
       kind: "checkin",
       agentId: agent.id,
       agentType: agent.agentType,
       taskTitle: agent.taskTitle,
+      contextTokens: agent.contextTokens,
     },
   );
 }
@@ -1701,6 +1733,13 @@ function handleSubAgentEvent(
   if (event.type === "compaction_end") {
     // Compaction replaces the prompt, so the next request is new content.
     agent.cacheBaseline = undefined;
+    // The size is unknown until the next response.
+    if (event.result) agent.contextTokens = undefined;
+    return;
+  }
+
+  if (event.type === "entry_appended" && event.entry?.type === "context_edit") {
+    agent.contextTokens = undefined;
     return;
   }
 
@@ -2092,6 +2131,7 @@ function spawnSubAgent(
   excludeTools?: string[],
   forkSystemPromptFile?: string,
   title?: unknown,
+  extraArgs?: string[],
 ): SubAgent {
   const id = String(persistedState.nextAgentId++);
   // Configured session-ID/path forks stay one-shot; current-session forks may
@@ -2123,6 +2163,7 @@ function spawnSubAgent(
     sessionId,
     sessionDir,
     taskTitle,
+    extraArgs,
   );
 
   const childEnv: NodeJS.ProcessEnv = {
@@ -3269,6 +3310,7 @@ type SubagentCompleteDetails = {
   agentType?: string;
   thinkingLevel?: ThinkingLevel;
   durationSec?: number;
+  contextTokens?: number;
 };
 
 type SubagentSpawnedDetails = SubagentSpawnPresentation & {
@@ -3579,7 +3621,7 @@ export default function (pi: ExtensionAPI) {
       if (details?.kind === "checkin") {
         const agentType = details.agentType || "unknown";
         const taskTitle = details.taskTitle || "(untitled task)";
-        const collapsed = `🤖📣 Sub-agent ${details.agentId ?? "?"} check-in | [${agentType}] ${taskTitle}`;
+        const collapsed = `🤖📣 Sub-agent ${details.agentId ?? "?"} check-in${contextSizeSuffix(details.contextTokens)} | [${agentType}] ${taskTitle}`;
         return renderSubagentMessage(
           message.content,
           expanded,
@@ -3606,7 +3648,7 @@ export default function (pi: ExtensionAPI) {
           : "?";
       const agentType = details?.agentType || "unknown";
       const taskTitle = details?.taskTitle || "(untitled task)";
-      const collapsed = `${emoji} Sub-agent ${details?.agentId ?? "?"} ${statusText} in ${duration} | [${agentType}] ${taskTitle}`;
+      const collapsed = `${emoji} Sub-agent ${details?.agentId ?? "?"} ${statusText} in ${duration}${contextSizeSuffix(details?.contextTokens)} | [${agentType}] ${taskTitle}`;
       return renderSubagentMessage(message.content, expanded, collapsed, theme);
     },
   );
@@ -3761,6 +3803,8 @@ export default function (pi: ExtensionAPI) {
             profile.tools,
             profile.excludeTools,
             preparedFork.systemPromptFile,
+            undefined,
+            profile.extraArgs,
           );
           agent.cacheBaseline = preparedFork.cacheBaseline;
           ctx.ui.notify(`Spawned sub-agent ${agent.id}`, "info");
@@ -4105,6 +4149,7 @@ export default function (pi: ExtensionAPI) {
         profile.excludeTools,
         preparedFork.systemPromptFile,
         params.title,
+        profile.extraArgs,
       );
       agent.cacheBaseline = preparedFork.cacheBaseline;
 
@@ -4614,6 +4659,9 @@ export default function (pi: ExtensionAPI) {
           ...(profile.excludeTools?.length
             ? [`\n  excludeTools: ${profile.excludeTools.join(", ")}`]
             : []),
+          ...(profile.extraArgs
+            ? [`\n  extraArgs: ${profile.extraArgs.join(" ")}`]
+            : []),
         ].join("");
         return `- ${name}\n  model: ${model}\n  thinkingLevel: ${thinkingLevel}\n  reusable: ${reusable}${toolLines}\n  whenToUse: ${whenToUse}`;
       });
@@ -4635,6 +4683,7 @@ export default function (pi: ExtensionAPI) {
             ...(profile.excludeTools
               ? { excludeTools: profile.excludeTools }
               : {}),
+            ...(profile.extraArgs ? { extraArgs: profile.extraArgs } : {}),
             whenToUse: profile.whenToUse,
           })),
         },
