@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.21.0 - 2026-12-31
 
 - Add `extraArgs` to agent types: more command-line arguments for the child's Pi, such as flags of other extensions.
 - Show how large a sub-agent's context is when it finishes and in its progress reports, such as "150k tokens of context".
