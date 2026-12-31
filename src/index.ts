@@ -3132,6 +3132,14 @@ function styleSubagentHeader(
   );
 }
 
+/** Cut a line without the full reset that Pi puts around the dots, which clears the background too. */
+function cutLine(text: string, width: number): string {
+  return truncateToWidth(text, width, "...").replace(
+    /\x1b\[0m(\.+)\x1b\[0m$/,
+    "$1\x1b[22;39m",
+  );
+}
+
 function renderCompactSubagentSpawn(
   details: SubagentSpawnPresentation,
   theme: Theme,
@@ -3148,7 +3156,7 @@ function renderCompactSubagentSpawn(
 
   return {
     render(width: number): string[] {
-      const lines = [truncateToWidth(text, width, "...")];
+      const lines = [cutLine(text, width)];
       const footer =
         action === "spawned" ? getDefaultSubagentFooter(details) : undefined;
       if (footer) {
@@ -3156,9 +3164,7 @@ function renderCompactSubagentSpawn(
           "",
           ...footer
             .split("\n")
-            .map((line) =>
-              truncateToWidth(theme.fg("muted", line), width, "..."),
-            ),
+            .map((line) => cutLine(theme.fg("muted", line), width)),
         );
       }
       return lines;
@@ -3340,7 +3346,7 @@ function renderCompactSubagentSteer(
 
   return {
     render(width: number): string[] {
-      return [truncateToWidth(text, width, "...")];
+      return [cutLine(text, width)];
     },
     invalidate() {},
   };

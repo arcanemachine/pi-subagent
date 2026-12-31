@@ -1782,6 +1782,8 @@ test("formats spawn output for agents and users", async () => {
     assert.ok(visibleWidth(narrowCompact[0] ?? "") <= 45);
     const narrowText = (narrowCompact[0] ?? "").replace(/\x1b\[[0-9;]*m/g, "");
     assert.ok(narrowText.endsWith("..."));
+    // A full reset would also clear the background around the line.
+    assert.ok(!narrowCompact[0]?.includes("\x1b[0m"));
 
     initTheme(undefined, false);
     const expanded = spawnTool.renderResult(
@@ -2928,6 +2930,7 @@ test("registers the supported command surface and steers all agents", async () =
   const narrowSteer = compactSteer.render(45)[0] ?? "";
   assert.ok(visibleWidth(narrowSteer) <= 45);
   assert.ok(narrowSteer.replace(/\x1b\[[0-9;]*m/g, "").endsWith("..."));
+  assert.ok(!narrowSteer.includes("\x1b[0m"));
 
   const expandedSteer = steerTool.renderResult(
     allResult,

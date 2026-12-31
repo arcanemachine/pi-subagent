@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep the background color behind the `...` of a cut-off sub-agent line.
+
 ## 1.20.0 - 2026-12-30
 
 - `/subagent open <id>`, or `o` in the fleet, shows a `pi --fork` command that continues a running, idle or finished sub-agent in its own Pi session. The sub-agent itself keeps working.
