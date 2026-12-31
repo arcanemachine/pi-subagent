@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Use two text colors instead of four on sub-agent messages, and drop the dim gray that was hard to read. Red and yellow now appear only for a sub-agent that failed or was interrupted.
+
 ## 1.20.1 - 2026-12-31
 
 - Keep the background color behind the `...` of a cut-off sub-agent line.

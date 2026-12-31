@@ -3095,20 +3095,20 @@ function getSubagentSpawnTaskTitle(details: SubagentSpawnPresentation): string {
   return details.taskTitle || getTaskTitle(details.task || "");
 }
 
-type HeaderColors = { name: ThemeColor; body: ThemeColor };
+type HeaderColors = { lead: ThemeColor; body: ThemeColor };
 const MESSAGE_COLORS: HeaderColors = {
-  name: "customMessageLabel",
+  lead: "customMessageLabel",
   body: "customMessageText",
 };
-const TOOL_COLORS: HeaderColors = { name: "toolTitle", body: "toolOutput" };
+const TOOL_COLORS: HeaderColors = { lead: "toolTitle", body: "toolOutput" };
 
-const OUTCOME_COLORS: Record<string, ThemeColor> = {
-  completed: "success",
+/** Only what went wrong gets a color of its own. */
+const PROBLEM_COLORS: Record<string, ThemeColor> = {
   errored: "error",
   "was interrupted": "warning",
 };
 const SUBAGENT_HEADER =
-  /^(\S+ )(Sub-agent \S+)( )(completed|errored|was interrupted|spawned|continued|check-in)(.*? \| \[[^\]]*\])(.*)$/;
+  /^(\S+ )(Sub-agent \S+ (completed|errored|was interrupted|spawned|continued|check-in))(.*)$/;
 
 /** Color a line such as "🤖✅ Sub-agent 6 completed in 54s | [neon] Title". */
 function styleSubagentHeader(
@@ -3118,17 +3118,14 @@ function styleSubagentHeader(
 ): string {
   const match = SUBAGENT_HEADER.exec(line);
   if (!match) return theme.fg(colors.body, line);
-  const [, emoji, name, space, state, metadata, title] = match as unknown as [
+  const [, emoji, lead, state, rest] = match as unknown as [
     string,
     ...string[],
   ];
   return (
     emoji +
-    theme.fg(colors.name, theme.bold(name!)) +
-    space +
-    theme.fg(OUTCOME_COLORS[state!] ?? colors.body, state!) +
-    theme.fg("dim", metadata!) +
-    theme.fg("text", title!)
+    theme.fg(PROBLEM_COLORS[state!] ?? colors.lead, theme.bold(lead!)) +
+    theme.fg(colors.body, rest!)
   );
 }
 
@@ -3180,9 +3177,9 @@ function renderExpandedSubagentSpawn(
 ): Component {
   const container = new Container();
   const heading = (text: string) =>
-    new Text(theme.fg(colors.name, theme.bold(text)), 0, 0);
+    new Text(theme.fg(colors.lead, theme.bold(text)), 0, 0);
   const field = (label: string, value: string) =>
-    new Text(theme.fg("dim", `${label}: `) + theme.fg("text", value), 0, 0);
+    new Text(theme.fg(colors.body, `${label}: ${value}`), 0, 0);
   container.addChild(heading("🤖🚀 Sub-agent spawned"));
   container.addChild(new Spacer(1));
   container.addChild(field("Agent ID", details.agentId || "?"));

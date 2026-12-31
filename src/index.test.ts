@@ -4956,14 +4956,13 @@ test("sub-agent messages color the state and keep the text", () => {
       { expanded },
       tagged,
     );
-  const name = "<customMessageLabel>*Sub-agent 6*</>";
   for (const [status, emoji, state, color] of [
-    ["completed", "🤖✅", "completed", "success"],
+    ["completed", "🤖✅", "completed", "customMessageLabel"],
     ["error", "🤖❌", "errored", "error"],
     ["interrupted", "🤖⚠️", "was interrupted", "warning"],
   ] as const) {
     const line = `${emoji} Sub-agent 6 ${state} in 54s | [neon] Fix [it]`;
-    const styled = `${emoji} ${name} <${color}>${state}</><dim> in 54s | [neon]</><text> Fix [it]`;
+    const styled = `${emoji} <${color}>*Sub-agent 6 ${state}*</><customMessageText> in 54s | [neon] Fix [it]`;
     const collapsed = complete(status, line, false);
     assert.equal(firstLine(collapsed), `${styled}</>`);
     assert.ok(
@@ -4977,7 +4976,8 @@ test("sub-agent messages color the state and keep the text", () => {
   }
 
   const checkin = "🤖📣 Sub-agent 6 check-in | [neon] Fix [it]";
-  const styledCheckin = `🤖📣 ${name} <customMessageText>check-in</><dim> | [neon]</><text> Fix [it]`;
+  const styledCheckin =
+    "🤖📣 <customMessageLabel>*Sub-agent 6 check-in*</><customMessageText> | [neon] Fix [it]";
   assert.equal(
     firstLine(complete("", checkin, false, { kind: "checkin" })),
     `${styledCheckin}</>`,
@@ -4991,7 +4991,7 @@ test("sub-agent messages color the state and keep the text", () => {
   const spawnTool = tools.find((tool) => tool.name === "subagent_spawn");
   assert.equal(
     firstLine(spawnTool.renderResult(spawned, { expanded: false }, tagged, {})),
-    "🤖🚀 <toolTitle>*Sub-agent 6*</> <toolOutput>spawned</><dim> | [neon]</><text> Fix [it]</>",
+    "🤖🚀 <toolTitle>*Sub-agent 6 spawned*</><toolOutput> | [neon] Fix [it]</>",
   );
   const continueTool = tools.find((tool) => tool.name === "subagent_continue");
   assert.equal(
@@ -5003,7 +5003,7 @@ test("sub-agent messages color the state and keep the text", () => {
         {},
       ),
     ),
-    "🤖🔁 <toolTitle>*Sub-agent 6*</> <toolOutput>continued</><dim> | [neon]</><text> Fix [it]</>",
+    "🤖🔁 <toolTitle>*Sub-agent 6 continued*</><toolOutput> | [neon] Fix [it]</>",
   );
   const expandedSpawn = renderers.get("subagent-spawned")(
     spawned,
@@ -5015,7 +5015,7 @@ test("sub-agent messages color the state and keep the text", () => {
     "<customMessageLabel>*🤖🚀 Sub-agent spawned*</>",
   );
   const expandedText = expandedSpawn.render(400).join("\n");
-  assert.ok(expandedText.includes("<dim>Agent ID: </><text>6</>"));
+  assert.ok(expandedText.includes("<customMessageText>Agent ID: 6</>"));
   assert.ok(expandedText.includes("<customMessageLabel>*Task:*</>"));
 });
 
