@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.20.1 - 2026-12-31
 
 - Keep the background color behind the `...` of a cut-off sub-agent line.
 
