@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.20.2 - 2026-12-31
 
 - Use two text colors instead of four on sub-agent messages, and drop the dim gray that was hard to read. Red and yellow now appear only for a sub-agent that failed or was interrupted.
 
