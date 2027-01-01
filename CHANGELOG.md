@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.22.0 - 2027-01-01
+
+- Fleet window: `h` explains the states and keys.
+- Fleet window: clearer states. Finished agents are "Idle" while they can get more work, and "Done" once they are closed, instead of "closed: idle limit". "Error" is now "Failed".
+- Fix finished agents being shown as stopped when they were closed afterwards. "Stopped" now means that an agent was stopped before it finished.
+
 ## 1.21.0 - 2026-12-31
 
 - Add `extraArgs` to agent types: more command-line arguments for the child's Pi, such as flags of other extensions.

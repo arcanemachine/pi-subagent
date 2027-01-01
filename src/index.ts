@@ -1246,7 +1246,8 @@ function transitionAgentStatus(
     nextStatus === "error" ||
     nextStatus === "interrupted"
   ) {
-    agent.endTime = Date.now();
+    // Closing an idle agent later does not make its work longer.
+    agent.endTime ??= Date.now();
     agent.currentTool = undefined;
     clearPendingCheckin(agent);
   }
@@ -1433,15 +1434,18 @@ function removeAgentFromTracking(id: string): void {
 function terminateSubAgentWithoutNotification(
   agent: SubAgent,
   action: string,
-  status: "interrupted" | "completed" = "interrupted",
+  closeReason?: SubAgent["closeReason"],
 ): void {
   clearSubAgentTimeout(agent);
   clearSubAgentShutdown(agent);
   cleanupForkSource(agent);
-  if (status === "completed") {
-    agent.closeReason = "idle_limit";
-  }
-  transitionAgentStatus(agent, status, action);
+  agent.closeReason = closeReason;
+  // An idle agent has finished its work, so nothing is interrupted.
+  transitionAgentStatus(
+    agent,
+    agent.status === "idle" ? "completed" : "interrupted",
+    action,
+  );
   agent.completionNotified = true;
   agent.process.kill();
   removeAgentFromTracking(agent.id);
@@ -1461,7 +1465,7 @@ function closeIdleSubAgent(agent: SubAgent): void {
   terminateSubAgentWithoutNotification(
     agent,
     "closed (idle limit)",
-    "completed",
+    "idle_limit",
   );
 }
 
@@ -2306,7 +2310,7 @@ function spawnSubAgent(
     if (agent.status === "idle") {
       transitionAgentStatus(
         agent,
-        "interrupted",
+        "completed",
         `process exited while idle${signal ? ` from ${signal}` : code !== undefined ? ` with code ${code}` : ""}`,
       );
       agent.completionNotified = true;

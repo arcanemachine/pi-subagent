@@ -106,12 +106,36 @@ function formatAgentId(id: string): string {
   return id.padStart(2, "0");
 }
 
-/** Combined right-side roster label: duration plus token count (`02m30s·0.072Mt`). */
+const STATUS_LABELS: Record<FleetAgentSummary["status"], string> = {
+  starting: "Starting",
+  running: "Working",
+  idle: "Idle",
+  completed: "Done",
+  error: "Failed",
+  interrupted: "Stopped",
+};
+
+const HELP: readonly (readonly [string, string])[] = [
+  ["● 01m10s·0.070Mt", "Working: the time, and its context in million tokens"],
+  ["✓ Idle", "Finished, and ready for more work (s)"],
+  ["✓ Done", "Finished and closed. You can still open a copy (o)"],
+  ["■ Stopped", "Stopped before it finished"],
+  ["✗ Failed", "Ended with an error"],
+  ["", ""],
+  ["", "Only the latest few stay idle. Older ones are closed by themselves,"],
+  ["", "and the oldest finished ones leave the list."],
+  ["", ""],
+  ["↑ ↓ or j k", "Select an agent"],
+  ["PgUp PgDn", "Scroll its session"],
+  ["s", "Guide a working agent, or give an idle one more work"],
+  ["o", "Show the command that opens a copy as a session"],
+  ["x / X", "Stop this agent / all agents"],
+  ["r / R", "Remove this finished agent / all finished ones"],
+];
+
+/** What the list shows on the right: the state, or `02m30s·0.072Mt` while it works. */
 function formatRosterState(agent: FleetAgentSummary): string {
-  if (agent.closeReason === "idle_limit") return "(closed: idle limit)";
-  if (agent.status === "idle") return "(idle)";
-  if (agent.status === "error") return "(error)";
-  if (agent.status === "interrupted") return "(stopped)";
+  if (!isWorking(agent)) return STATUS_LABELS[agent.status];
   const duration = formatDuration(agent);
   const tokens = formatContextTokens(agent.contextTokens);
   return tokens ? `${duration}·${tokens}` : duration;
@@ -125,12 +149,12 @@ function rosterRowWidth(agent: FleetAgentSummary): number {
   return left + 1 + right;
 }
 
+function isWorking(agent: FleetAgentSummary | undefined): boolean {
+  return agent?.status === "starting" || agent?.status === "running";
+}
+
 function isSteerable(agent: FleetAgentSummary | undefined): boolean {
-  return (
-    agent?.status === "starting" ||
-    agent?.status === "running" ||
-    agent?.status === "idle"
-  );
+  return isWorking(agent) || agent?.status === "idle";
 }
 
 function isFinished(agent: FleetAgentSummary | undefined): boolean {
@@ -154,7 +178,7 @@ export class SubagentFleetComponent implements Component, Focusable {
   private detailAutoFollow = true;
   private detailLineCount = 0;
   private bodyHeight = 8;
-  private mode: "browse" | "steer" | "confirm" = "browse";
+  private mode: "browse" | "steer" | "confirm" | "help" = "browse";
   private steerTargetId: string | undefined;
   private confirmAction:
     | { kind: "remove-selected"; targetId: string }
@@ -371,12 +395,20 @@ export class SubagentFleetComponent implements Component, Focusable {
       }
       return;
     }
-
-    if (
+    const isHelpKey = matchesKey(data, "h") || data === "?";
+    const isCloseKey =
       matchesKey(data, "escape") ||
       matchesKey(data, "ctrl+c") ||
-      matchesKey(data, "q")
-    ) {
+      matchesKey(data, "q");
+    if (this.mode === "help" || isHelpKey) {
+      if (isHelpKey || isCloseKey) {
+        this.mode = this.mode === "help" ? "browse" : "help";
+        this.tui.requestRender();
+      }
+      return;
+    }
+
+    if (isCloseKey) {
       this.done(undefined);
       return;
     }
@@ -518,9 +550,7 @@ export class SubagentFleetComponent implements Component, Focusable {
     const lines: string[] = [];
     const identity = `${agent.agentType ?? "agent"} · ${agent.model ?? "model unknown"}`;
     const tokens = formatContextTokens(agent.contextTokens);
-    const statusText =
-      agent.closeReason === "idle_limit" ? "closed (idle limit)" : agent.status;
-    const state = `${statusGlyph(agent, this.theme)} ${statusText} · ${formatDuration(agent)}${tokens ? ` · ${tokens}` : ""}`;
+    const state = `${statusGlyph(agent, this.theme)} ${STATUS_LABELS[agent.status]} · ${formatDuration(agent)}${tokens ? ` · ${tokens}` : ""}`;
     lines.push(
       rightAligned(
         this.theme.fg("muted", ` ${identity}`),
@@ -647,26 +677,49 @@ export class SubagentFleetComponent implements Component, Focusable {
           : action?.kind === "stop-all"
             ? "Stop ALL running subagents?"
             : "Remove the selected subagent?";
-    const popupWidth = Math.min(60, width);
+    return this.popupLines(
+      [message, this.theme.fg("dim", "Enter/Y/y confirm · Esc cancel")],
+      60,
+      width,
+    );
+  }
+
+  private helpLines(width: number): string[] {
+    const keyWidth = Math.max(...HELP.map(([key]) => visibleWidth(key))) + 2;
+    return this.popupLines(
+      [
+        this.theme.bold("Sub-agents: Help"),
+        "",
+        ...HELP.map(([key, text]) =>
+          key ? fit(key, keyWidth) + this.theme.fg("dim", text) : text,
+        ),
+        "",
+        this.theme.fg("dim", "h or Esc: back"),
+      ],
+      76,
+      width,
+    );
+  }
+
+  private popupLines(
+    content: readonly string[],
+    maxWidth: number,
+    width: number,
+  ): string[] {
+    const popupWidth = Math.min(maxWidth, width);
     const innerWidth = Math.max(1, popupWidth - 2);
     const leftPadding = Math.floor((width - popupWidth) / 2);
     const rightPadding = Math.max(0, width - popupWidth - leftPadding);
     const border = (text: string) => this.theme.fg("border", text);
-    const center = (line: string) =>
-      `${" ".repeat(leftPadding)}${line}${" ".repeat(rightPadding)}`;
     return [
-      center(border(`╭${"─".repeat(innerWidth)}╮`)),
-      center(border("│") + fit(` ${message}`, innerWidth) + border("│")),
-      center(
-        border("│") +
-          fit(
-            this.theme.fg("dim", " Enter/Y/y confirm · Esc cancel"),
-            innerWidth,
-          ) +
-          border("│"),
+      border(`╭${"─".repeat(innerWidth)}╮`),
+      ...content.map(
+        (line) => border("│") + fit(` ${line}`, innerWidth) + border("│"),
       ),
-      center(border(`╰${"─".repeat(innerWidth)}╯`)),
-    ];
+      border(`╰${"─".repeat(innerWidth)}╯`),
+    ].map(
+      (line) => `${" ".repeat(leftPadding)}${line}${" ".repeat(rightPadding)}`,
+    );
   }
 
   render(width: number): string[] {
@@ -679,10 +732,12 @@ export class SubagentFleetComponent implements Component, Focusable {
       ];
     }
 
-    if (this.mode === "confirm") {
-      return this.confirmationLines(width).map((line) =>
-        truncateToWidth(line, width, ""),
-      );
+    if (this.mode === "confirm" || this.mode === "help") {
+      const lines =
+        this.mode === "help"
+          ? this.helpLines(width)
+          : this.confirmationLines(width);
+      return lines.map((line) => truncateToWidth(line, width, ""));
     }
 
     const innerWidth = width - 2;
@@ -715,10 +770,7 @@ export class SubagentFleetComponent implements Component, Focusable {
     const lines = [border(`╭${"─".repeat(innerWidth)}╮`)];
     lines.push(
       border("│") +
-        fit(
-          ` ${this.theme.bold("Subagents")} ${this.theme.fg("dim", "· mini sessions")}`,
-          innerWidth,
-        ) +
+        fit(` ${this.theme.bold("Sub-agents")}`, innerWidth) +
         border("│"),
     );
     lines.push(
@@ -771,12 +823,14 @@ export class SubagentFleetComponent implements Component, Focusable {
     const position = this.agents.length
       ? `${this.selected + 1}/${this.agents.length}`
       : "0/0";
+    const keys =
+      "h help · ↑↓ agent · PgUp/PgDn scroll · s steer/continue · o open · r remove · x stop · Esc close";
     const footer =
       this.mode === "steer"
         ? " Enter send · Esc cancel"
         : this.feedback
-          ? ` ${this.feedback} · ↑↓ agents · s steer/continue · o open · r remove · x stop · Esc close`
-          : ` ↑↓/jk agent · PgUp/PgDn session · s steer/continue · o open · r/R remove · x/X stop · Esc close · ${position}`;
+          ? ` ${this.feedback} · ${keys}`
+          : ` ${position} · ${keys}`;
     lines.push(
       border("│") + fit(this.theme.fg("dim", footer), innerWidth) + border("│"),
     );

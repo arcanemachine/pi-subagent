@@ -813,6 +813,14 @@ test("current-session forks are reusable by default and continue in the same chi
     });
     assert.equal(untitled.details.taskTitle, "untitled task");
 
+    // Its work was done, so a process that ends later does not interrupt it.
+    emit({ type: "agent_start" });
+    emit({ type: "message_end", message: assistantMessage("third result") });
+    emit({ type: "agent_settled" });
+    assert.equal(source.getAgent(agentId)?.status, "idle");
+    proc.emit("exit", null, "SIGKILL");
+    assert.equal(source.getAgent(agentId)?.status, "completed");
+
     // Without a usable title, the task supplies it as before.
     for (const [title, expected] of [
       [undefined, "third task"],
@@ -2854,6 +2862,76 @@ test("fleet stop actions terminate active agents but retain their sessions", () 
   assert.equal(source.stopAllRunning().message, "Stopped 1 running sub-agent.");
   assert.equal(source.getAgent("T-stop-two")?.status, "interrupted");
   assert.equal(source.listAgents().length, 2);
+
+  // It had finished its work, so this is no interruption.
+  __test.addMockAgent("T-stop-idle", { status: "idle", endTime: 1000 });
+  assert.equal(source.stop("T-stop-idle").ok, true);
+  const finished = source.getAgent("T-stop-idle");
+  assert.equal(finished?.status, "completed");
+  assert.equal(finished?.closeReason, undefined);
+  assert.equal(finished?.endTime, 1000);
+});
+
+test("fleet window names the states, and h explains them", () => {
+  const states = {
+    completed: "Done",
+    idle: "Idle",
+    error: "Failed",
+    interrupted: "Stopped",
+  };
+  const agents = Object.keys(states).map((status, index) => ({
+    id: String(index),
+    agentType: "worker",
+    status: status as FleetAgentDetail["status"],
+    taskTitle: "task",
+    task: "task",
+    startTime: 0,
+    endTime: 1000,
+    activity: [],
+    currentResponsePreview: "",
+  }));
+  let isClosed = false;
+  const component = new SubagentFleetComponent(
+    { terminal: { rows: 40, columns: 90 }, requestRender() {} } as never,
+    {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as never,
+    {
+      listAgents: () => agents,
+      getAgent: (id: string) => agents.find((agent) => agent.id === id),
+    } as never,
+    () => {
+      isClosed = true;
+    },
+    60_000,
+  );
+  const readScreen = () => component.render(90).join("\n");
+
+  try {
+    for (const [index, label] of Object.values(states).entries()) {
+      assert.match(readScreen(), new RegExp(`0${index} worker +${label}│`));
+    }
+    for (const closeKey of ["\x1b", "h", "?", "q"]) {
+      component.handleInput("h");
+      for (const label of Object.values(states)) {
+        assert.match(readScreen(), new RegExp(`[✓■✗] ${label} +\\w`));
+      }
+      component.handleInput("x");
+      assert.match(readScreen(), /Sub-agents: Help/);
+      component.handleInput(closeKey);
+      assert.doesNotMatch(readScreen(), /Sub-agents: Help/);
+      assert.equal(isClosed, false);
+    }
+    component.handleInput("?");
+    assert.match(readScreen(), /Sub-agents: Help/);
+    for (const width of [36, 60, 90]) {
+      assert.ok(component.render(width).every((l) => visibleWidth(l) <= width));
+    }
+  } finally {
+    component.dispose();
+  }
 });
 
 test("registers the supported command surface and steers all agents", async () => {
@@ -4678,7 +4756,7 @@ test("fleet window continues an idle reusable agent", () => {
 
   try {
     let lines = component.render(90);
-    assert.ok(lines.some((line) => line.includes("(idle)")));
+    assert.ok(lines.some((line) => /✓ .* Idle/.test(line)));
     assert.ok(
       lines.some((line) => line.includes("Press s to continue idle-one")),
     );
@@ -4765,7 +4843,7 @@ test("fleet window shows timer and token count in roster and detail header", () 
     );
     // The selected agent (ctx-one) detail header appends the token count.
     assert.ok(
-      lines.some((line) => line.includes("running · 01m30s · 0.072Mt")),
+      lines.some((line) => line.includes("Working · 01m30s · 0.072Mt")),
       "detail header shows status, timer, and token count",
     );
     assert.ok(lines.every((line) => visibleWidth(line) <= 90));

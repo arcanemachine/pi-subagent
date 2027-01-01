@@ -104,6 +104,13 @@ Agent names are exact configuration keys. `fork` is reserved for the built-in cu
 
 The fleet presents each sub-agent as a small, selectable Pi session. It shows the current activity, streamed response preview, elapsed time, context usage, and final result when available.
 
+The list shows the time and context size of working agents (`01m10s·0.070Mt`, in million tokens), and the state of the others:
+
+- **Idle:** finished, and ready for more work.
+- **Done:** finished and closed. You can still open a copy.
+- **Stopped:** stopped before it finished.
+- **Failed:** ended with an error.
+
 | Key                     | Action                                                |
 | ----------------------- | ----------------------------------------------------- |
 | `↑` / `↓`, `j` / `k`    | Select a sub-agent                                    |
@@ -112,6 +119,7 @@ The fleet presents each sub-agent as a small, selectable Pi session. It shows th
 | `o`                     | Show a `pi --fork` command for the selected sub-agent |
 | `x` / `X`               | Stop the selected sub-agent / all running             |
 | `r` / `R`               | Remove the selected result / all finished             |
+| `h` or `?`              | Explain the states and keys                           |
 | `Escape`                | Cancel the current action or close the fleet          |
 
 Stopping and removal require confirmation. Starting and running agents can be steered or stopped; idle reusable agents can be continued with `s` or stopped; completed, errored, and stopped agents can be removed. The fleet retains the 20 most recent finished sessions without keeping their child processes alive, while idle reusable agents stay live up to the idle limit (least recently used closed first), with closed agents remaining in finished history.
