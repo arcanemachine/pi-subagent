@@ -28,7 +28,7 @@ Match existing commits:
 
 ## Critical Implementation Notes
 
-- Sub-agents run via `pi --mode rpc` with `--no-session` or `--fork`
+- Sub-agents run via `pi --mode rpc` and save their sessions in `~/.pi/agent/sessions/subagents/`; those started with `--fork` from a string `fork` use Pi's normal folder
 - Built-in current-session fork agent name `fork` is reserved; its children keep the parent's tool registration to preserve prompt cache, reuse the parent's provider session-affinity headers and `prompt_cache_key` (only when the fork runs on the parent's model), and block `subagent_*` calls except `subagent_complete` without changing the tool set, unless `allowNestedSubagents` is on. The parent decides that at spawn (`PI_SUBAGENT_FORK_MAY_NEST` and the wording of the assignment), since the child may not trust the project's settings
 - A child's `subagent` status, sent over RPC, tells the parent that the child's own agents still run. Until they finish, `agent_settled` does not count as completion. Steer such a waiting child with `prompt`: Pi only queues a `steer` between turns, and a queued message stops the nested completion from starting the next turn
 - Same-model `claude-bridge` forks also copy the bridge's saved session state to the child's session ID and pass on the parent's exact system prompt. This depends on the bridge's private file format: if it changes, forks still run but miss the cache on their first request
