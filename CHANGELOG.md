@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.22.1 - 2027-01-01
+
+- Rewrite the README, and move the details to `docs/reference.md`.
+- The hint about custom sub-agents links to the README's "Configuration" part.
+
 ## 1.22.0 - 2027-01-01
 
 - Fleet window: `h` explains the states and keys.

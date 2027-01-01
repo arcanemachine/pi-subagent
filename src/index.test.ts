@@ -1595,7 +1595,7 @@ test("renders the default footer only for user-facing spawn output", async () =>
     assert.ok(compactText.includes("You're using the default sub-agent."));
     assert.ok(
       compactText.includes(
-        "To set up custom sub-agents, see https://github.com/arcanemachine/pi-subagent#quick-start",
+        "To set up custom sub-agents, see https://github.com/arcanemachine/pi-subagent#configuration",
       ),
     );
 

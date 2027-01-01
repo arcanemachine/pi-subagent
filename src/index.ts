@@ -3081,7 +3081,7 @@ function formatSubagentTimeout(timeoutSeconds?: number): string {
 
 const DEFAULT_SUBAGENT_FOOTER =
   "You're using the default sub-agent.\n\n" +
-  "To set up custom sub-agents, see https://github.com/arcanemachine/pi-subagent#quick-start";
+  "To set up custom sub-agents, see https://github.com/arcanemachine/pi-subagent#configuration";
 
 function getDefaultSubagentFooter(
   details: SubagentSpawnPresentation,
