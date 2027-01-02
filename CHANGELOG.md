@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.23.0 - 2027-01-02
+
+- Sub-agents that were open when you quit Pi, or when it crashed, can be continued after you reopen the session: with `s` in the fleet window, or by asking Pi. Nothing resumes by itself.
+
 ## 1.22.1 - 2027-01-01
 
 - Rewrite the README, and move the details to `docs/reference.md`.

@@ -26,6 +26,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -36,6 +37,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   openSubagentFleet,
+  type CloseReason,
   type FleetAgentDetail,
   type FleetAgentSummary,
   type FleetDataSource,
@@ -68,8 +70,32 @@ type CacheBaseline = {
   reportsCache: boolean;
 };
 
+/** What it takes to start an agent's process, saved while the agent is open. */
+type AgentSetup = {
+  id: string;
+  task: string;
+  taskTitle: string;
+  agentType: string;
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  extraContext?: string;
+  reusable: boolean;
+  tools?: string[];
+  excludeTools?: string[];
+  extraArgs?: string[];
+  session: SavedSession;
+  startTime: number;
+  isDefaultSubagent: boolean;
+  showDefaultSubagentFooter: boolean;
+  forkCurrent: boolean;
+  /** Set for a fork on its parent's model, which shares the prompt cache. */
+  forkParentSessionId?: string;
+};
+
 interface SubAgent {
   id: string;
+  /** Unset for an agent started by an older version, before a reload. */
+  setup?: AgentSetup;
   process: ChildProcess;
   task: string;
   taskTitle: string;
@@ -84,7 +110,7 @@ interface SubAgent {
     | "completed"
     | "error"
     | "interrupted";
-  closeReason?: "idle_limit";
+  closeReason?: CloseReason;
   idleSequence?: number;
   reusable?: boolean;
   activity: string[];
@@ -168,6 +194,8 @@ interface PersistedSubagentState {
   pendingCompletions: PendingCompletion[];
   reloadWatchdog?: NodeJS.Timeout;
   reloadFlushTimer?: NodeJS.Timeout;
+  /** Where this session keeps its open agents, so that they survive Pi. */
+  openAgentsFile?: string;
 }
 
 const RUNTIME_STATE_SYMBOL = Symbol.for("pi-subagent.runtime-state.v1");
@@ -314,6 +342,7 @@ const FORKED_NESTING_SUBAGENT_GUIDANCE = `Honor applicable user constraints from
 const FORKED_SUBAGENT_COMPLETION_INSTRUCTIONS = `Stay strictly in scope. If too large, finish the highest-value slice and note what remains.
 
 When done or blocked, return the full deliverable for the parent as your final response. Include evidence, changed files, commands, or open questions only when relevant; skip process narration.`;
+const RESUMED_SUBAGENT_NOTE = `Pi was restarted. If you were working on something, you were cut off, and anything you ran in the background has stopped.`;
 const CONTINUED_SUBAGENT_INTRO = `Complete only this follow-up (your prior transcript is context; do not repeat finished work):`;
 const CONTINUED_SUBAGENT_COMPLETION = `Honor applicable user constraints. When done or blocked, call \`subagent_complete\` with the full deliverable for the parent.`;
 const CONTINUED_FORK_SUBAGENT_COMPLETION = `Honor applicable user constraints (subagent tools remain unavailable). When done or blocked, return the full deliverable for the parent as your final response.`;
@@ -1408,6 +1437,93 @@ function requestProcessShutdown(agent: SubAgent): void {
   agent.shutdownHandle.unref?.();
 }
 
+function getSubagentSessionsDir(): string {
+  return join(getAgentDir(), "sessions", "subagents");
+}
+
+function getOpenAgentsFile(ctx: ExtensionContext): string | undefined {
+  // Without a saved session, there is nothing to come back to.
+  return ctx.sessionManager.getSessionFile()
+    ? join(
+        getSubagentSessionsDir(),
+        `${ctx.sessionManager.getSessionId()}.open.json`,
+      )
+    : undefined;
+}
+
+function readOpenAgents(): AgentSetup[] {
+  const file = persistedState.openAgentsFile;
+  if (!file) return [];
+  try {
+    const saved: unknown = JSON.parse(readFileSync(file, "utf8"));
+    return Array.isArray(saved)
+      ? (saved as AgentSetup[]).filter(
+          (setup) => /^\d+$/.test(setup?.id) && setup.session?.id,
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function updateOpenAgents(id: string, setup?: AgentSetup): void {
+  const file = persistedState.openAgentsFile;
+  if (!file) return;
+  const open = readOpenAgents().filter((saved) => saved.id !== id);
+  if (setup) open.push(setup);
+  try {
+    if (open.length === 0) {
+      rmSync(file, { force: true });
+      return;
+    }
+    mkdirSync(dirname(file), { recursive: true });
+    const temporary = `${file}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify(open), { mode: 0o600 });
+    renameSync(temporary, file);
+  } catch {
+    // The agent still works. It only can't be continued after a restart.
+  }
+}
+
+/** List the agents that were open when Pi quit, to be continued on request. */
+function restoreOpenAgents(): void {
+  for (const setup of readOpenAgents()) {
+    const { session } = setup;
+    if (!SessionManager.findById(session.cwd, session.id, session.dir)) {
+      updateOpenAgents(setup.id);
+      continue;
+    }
+    persistedState.nextAgentId = Math.max(
+      persistedState.nextAgentId,
+      Number(setup.id) + 1,
+    );
+    recentFleetAgents.set(setup.id, {
+      id: setup.id,
+      agentType: setup.agentType,
+      model: setup.model,
+      status: "interrupted",
+      closeReason: "pi_quit",
+      taskTitle: setup.taskTitle,
+      task: setup.task,
+      startTime: setup.startTime,
+      lastAction: "stopped when Pi quit",
+      activity: ["■ Stopped when Pi quit. Press s to continue it."],
+      currentResponsePreview: "",
+      session,
+    });
+  }
+}
+
+/** Stop all agents because Pi leaves the session, which still lists them. */
+function stopAllAgents(action: string): void {
+  for (const agent of Array.from(activeAgents.values())) {
+    terminateSubAgentWithoutNotification(agent, action, "pi_quit");
+  }
+  activeAgents.clear();
+  recentFleetAgents.clear();
+  persistedState.pendingCompletions.length = 0;
+}
+
 function rememberAgentForFleet(agent: SubAgent): void {
   if (!isAgentFinished(agent)) return;
 
@@ -1448,6 +1564,7 @@ function terminateSubAgentWithoutNotification(
   );
   agent.completionNotified = true;
   agent.process.kill();
+  if (closeReason !== "pi_quit") updateOpenAgents(agent.id);
   removeAgentFromTracking(agent.id);
 }
 
@@ -1594,6 +1711,13 @@ function notifyAgentCompletion(
     enforceIdleSubagentLimit(agent.id);
     updateSubAgentStatus();
     return;
+  }
+  // A process that died, for example along with Pi, can be continued later.
+  if (
+    !agent.processExited ||
+    (agent.status === "completed" && !agent.reusable)
+  ) {
+    updateOpenAgents(agent.id);
   }
   requestProcessShutdown(agent);
   removeAgentFromTracking(agent.id);
@@ -1980,6 +2104,28 @@ type PreparedForkSource = {
   cleanup: () => void;
 };
 
+function removeTempDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {}
+}
+
+function writeForkSystemPrompt(
+  ctx: ExtensionContext,
+  dir: string,
+): string | undefined {
+  if (typeof ctx.getSystemPrompt !== "function") return undefined;
+  try {
+    const systemPrompt = getForkSystemPrompt(ctx);
+    if (typeof systemPrompt !== "string" || !systemPrompt) return undefined;
+    const file = join(dir, "system-prompt.txt");
+    writeFileSync(file, systemPrompt, { mode: 0o600 });
+    return file;
+  } catch {
+    return undefined;
+  }
+}
+
 function prepareCurrentSessionForkSource(
   ctx: ExtensionContext,
   preserveSystemPrompt = false,
@@ -2025,27 +2171,10 @@ function prepareCurrentSessionForkSource(
       .join("\n");
     writeFileSync(path, `${lines}\n`, { mode: 0o600 });
 
-    let systemPromptFile: string | undefined;
-    if (preserveSystemPrompt && typeof ctx.getSystemPrompt === "function") {
-      try {
-        const systemPrompt = getForkSystemPrompt(ctx);
-        if (typeof systemPrompt === "string" && systemPrompt.length > 0) {
-          systemPromptFile = join(tempDir, "system-prompt.txt");
-          writeFileSync(systemPromptFile, systemPrompt, { mode: 0o600 });
-        }
-      } catch {
-        systemPromptFile = undefined;
-      }
-    }
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      try {
-        rmSync(tempDir, { recursive: true, force: true });
-      } catch {}
-    };
+    const systemPromptFile = preserveSystemPrompt
+      ? writeForkSystemPrompt(ctx, tempDir)
+      : undefined;
+    const cleanup = () => removeTempDir(tempDir);
     let cacheBaseline: CacheBaseline | undefined;
     for (const entry of entries) {
       if (entry.type === "compaction") cacheBaseline = undefined;
@@ -2061,9 +2190,7 @@ function prepareCurrentSessionForkSource(
       cleanup,
     };
   } catch (error) {
-    try {
-      rmSync(tempDir, { recursive: true, force: true });
-    } catch {}
+    removeTempDir(tempDir);
     throw error;
   }
 }
@@ -2115,6 +2242,11 @@ function resolveSpawnReusable(
   return isReusableType(profile) && requested !== false;
 }
 
+/** Without `subagent_complete`, a fork delivers by its final response. */
+function completesByFinalResponse(forkCurrent: boolean): boolean {
+  return forkCurrent && !isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
+}
+
 function spawnSubAgent(
   task: string,
   model: string,
@@ -2141,8 +2273,7 @@ function spawnSubAgent(
   // Configured session-ID/path forks stay one-shot; current-session forks may
   // stay alive, which keeps their session and cached prompt prefix intact.
   const agentReusable = reusable && (forkCurrent || !fork);
-  const completesByResponse =
-    forkCurrent && !isTruthyEnv(process.env.PI_SUBAGENT_CHILD);
+  const completesByResponse = completesByFinalResponse(forkCurrent);
   const preservesForkIdentity = forkCurrent && forkSameModel;
   const seededBridgeState =
     preservesForkIdentity && forkParentSessionId && isClaudeBridgeModel(model)
@@ -2155,25 +2286,71 @@ function spawnSubAgent(
   // `pi --fork` still finds them. With a configured fork, the option would also
   // change where Pi looks for the source.
   const sessionDir =
-    fork && !forkCurrent
-      ? undefined
-      : join(getAgentDir(), "sessions", "subagents");
+    fork && !forkCurrent ? undefined : getSubagentSessionsDir();
+  return startSubAgent(
+    {
+      id,
+      task,
+      taskTitle,
+      agentType,
+      model,
+      thinkingLevel,
+      extraContext,
+      reusable: agentReusable,
+      tools,
+      excludeTools,
+      extraArgs,
+      session: { id: sessionId, dir: sessionDir, cwd },
+      startTime: Date.now(),
+      isDefaultSubagent,
+      showDefaultSubagentFooter,
+      forkCurrent,
+      forkParentSessionId: preservesForkIdentity
+        ? forkParentSessionId
+        : undefined,
+    },
+    {
+      prompt: completesByResponse
+        ? formatForkSubagentPrompt(task, extraContext, allowNestedSubagents)
+        : formatSubagentPrompt(task, extraContext),
+      timeoutSeconds: timeoutSecondsOverride,
+      fork,
+      forkSystemPromptFile,
+      cleanup: forkCleanup,
+      cleanupBridgeState: seededBridgeState?.cleanup,
+    },
+  );
+}
+
+type StartOptions = {
+  prompt: string;
+  timeoutSeconds?: number;
+  fork?: string;
+  forkSystemPromptFile?: string;
+  cleanup?: () => void;
+  cleanupBridgeState?: () => void;
+};
+
+/** Start a new agent's process, or restart one saved earlier. */
+function startSubAgent(setup: AgentSetup, options: StartOptions): SubAgent {
+  const { id, model, tools, excludeTools, forkCurrent, forkParentSessionId } =
+    setup;
   const args = buildSubAgentArgs(
     model,
-    thinkingLevel,
-    fork,
+    setup.thinkingLevel,
+    options.fork,
     tools,
     excludeTools,
-    sessionId,
-    sessionDir,
-    taskTitle,
-    extraArgs,
+    setup.session.id,
+    setup.session.dir,
+    setup.taskTitle,
+    setup.extraArgs,
   );
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
   };
-  if (agentReusable) {
+  if (setup.reusable) {
     childEnv.PI_SUBAGENT_KEEP_ALIVE = "1";
   } else {
     delete childEnv.PI_SUBAGENT_KEEP_ALIVE;
@@ -2187,15 +2364,16 @@ function spawnSubAgent(
     } else {
       delete childEnv.PI_SUBAGENT_FORK_MAY_NEST;
     }
-    if (preservesForkIdentity && forkParentSessionId) {
+    if (forkParentSessionId) {
       // A same-model fork already sends its parent's ID, so its own forks do too.
       childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID =
         process.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID || forkParentSessionId;
     } else {
       delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
     }
-    if (preservesForkIdentity && forkSystemPromptFile) {
-      childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE = forkSystemPromptFile;
+    if (forkParentSessionId && options.forkSystemPromptFile) {
+      childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE =
+        options.forkSystemPromptFile;
     } else {
       delete childEnv.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE;
     }
@@ -2213,40 +2391,41 @@ function spawnSubAgent(
   let proc: ChildProcess;
   try {
     proc = spawnProcess("pi", args, {
-      cwd,
+      cwd: setup.session.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       detached: false,
       env: childEnv,
     });
   } catch (error) {
-    seededBridgeState?.cleanup();
-    forkCleanup?.();
+    options.cleanupBridgeState?.();
+    options.cleanup?.();
     throw error;
   }
 
   const agent: SubAgent = {
     id,
+    setup,
     process: proc,
-    task,
-    taskTitle,
-    session: { id: sessionId, dir: sessionDir, cwd },
-    agentType,
+    task: setup.task,
+    taskTitle: setup.taskTitle,
+    session: setup.session,
+    agentType: setup.agentType,
     model,
-    thinkingLevel,
-    extraContext,
-    isDefaultSubagent,
-    showDefaultSubagentFooter,
+    thinkingLevel: setup.thinkingLevel,
+    extraContext: setup.extraContext,
+    isDefaultSubagent: setup.isDefaultSubagent,
+    showDefaultSubagentFooter: setup.showDefaultSubagentFooter,
     status: "starting",
     activity: [],
     currentResponsePreview: "",
-    startTime: Date.now(),
+    startTime: setup.startTime,
     lastAction: "starting",
     lastActivity: Date.now(),
     receivedEvent: false,
-    reusable: agentReusable,
-    forkSourceCleanup: forkCleanup,
-    bridgeStateFailureCleanup: seededBridgeState?.cleanup,
-    completesByResponse,
+    reusable: setup.reusable,
+    forkSourceCleanup: options.cleanup,
+    bridgeStateFailureCleanup: options.cleanupBridgeState,
+    completesByResponse: completesByFinalResponse(forkCurrent),
     forkMayNest: forkCurrent && allowNestedSubagents,
     checkinSupported:
       !forkCurrent &&
@@ -2345,16 +2524,13 @@ function spawnSubAgent(
   });
 
   // Send the initial prompt
-  const prompt = JSON.stringify({
-    type: "prompt",
-    message: completesByResponse
-      ? formatForkSubagentPrompt(task, extraContext, agent.forkMayNest)
-      : formatSubagentPrompt(task, extraContext),
-  });
-  proc.stdin?.write(prompt + "\n");
+  proc.stdin?.write(
+    JSON.stringify({ type: "prompt", message: options.prompt }) + "\n",
+  );
 
   activeAgents.set(id, agent);
-  scheduleSubAgentTimeout(agent, timeoutSecondsOverride);
+  updateOpenAgents(id, setup);
+  scheduleSubAgentTimeout(agent, options.timeoutSeconds);
 
   updateSubAgentStatus();
   return agent;
@@ -2575,6 +2751,7 @@ function scheduleReloadWatchdog(): void {
       terminateSubAgentWithoutNotification(
         agent,
         "orphaned after failed reload",
+        "pi_quit",
       );
     }
     activeAgents.clear();
@@ -2795,6 +2972,49 @@ type ContinueSubAgentResult =
         | "empty_task";
     };
 
+/** Start an agent that was open when Pi quit, from its saved session. */
+function resumeSubAgent(
+  id: string,
+  task: string,
+  title?: unknown,
+): SubAgent | undefined {
+  const saved = readOpenAgents().find((setup) => setup.id === id);
+  if (!saved) return undefined;
+
+  let promptDir: string | undefined;
+  let forkSystemPromptFile: string | undefined;
+  // As for a new fork: the prompt only matters for the cache of the same model.
+  if (
+    saved.forkParentSessionId &&
+    currentCtx &&
+    isClaudeBridgeModel(saved.model) &&
+    getCurrentModelReference(currentCtx) === saved.model
+  ) {
+    promptDir = mkdtempSync(join(tmpdir(), "pi-subagent-fork-"));
+    forkSystemPromptFile = writeForkSystemPrompt(currentCtx, promptDir);
+  }
+  const agent = startSubAgent(
+    {
+      ...saved,
+      task,
+      taskTitle: getAgentTitle(task, title),
+      startTime: Date.now(),
+    },
+    {
+      prompt: `${RESUMED_SUBAGENT_NOTE}\n\n${formatContinuedSubagentPrompt(
+        task,
+        saved.extraContext,
+        completesByFinalResponse(saved.forkCurrent),
+        saved.forkCurrent && allowNestedSubagents,
+      )}`,
+      forkSystemPromptFile,
+      cleanup: promptDir ? () => removeTempDir(promptDir) : undefined,
+    },
+  );
+  recentFleetAgents.delete(id);
+  return agent;
+}
+
 function continueSubAgent(
   id: string,
   task: string,
@@ -2807,10 +3027,17 @@ function continueSubAgent(
 
   const agent = activeAgents.get(id);
   if (!agent) {
-    if (recentFleetAgents.get(id)?.closeReason === "idle_limit") {
+    const closeReason = recentFleetAgents.get(id)?.closeReason;
+    if (closeReason === "idle_limit") {
       return { ok: false, reason: "closed_idle_limit" };
     }
-    return { ok: false, reason: "not_found" };
+    const resumed =
+      closeReason === "pi_quit"
+        ? resumeSubAgent(id, trimmedTask, title)
+        : undefined;
+    return resumed
+      ? { ok: true, agent: resumed }
+      : { ok: false, reason: "not_found" };
   }
 
   if (!agent.reusable) {
@@ -2832,6 +3059,15 @@ function continueSubAgent(
   clearSubAgentTimeout(agent);
   agent.task = trimmedTask;
   agent.taskTitle = getAgentTitle(trimmedTask, title);
+  if (agent.setup) {
+    agent.setup = {
+      ...agent.setup,
+      task: agent.task,
+      taskTitle: agent.taskTitle,
+      startTime: Date.now(),
+    };
+    updateOpenAgents(id, agent.setup);
+  }
   agent.status = "starting";
   agent.startTime = Date.now();
   agent.endTime = undefined;
@@ -2981,7 +3217,10 @@ function createFleetDataSource(): FleetDataSource {
     },
     steer: (id, text) => {
       const agent = activeAgents.get(id);
-      if (agent?.status === "idle") {
+      if (
+        agent?.status === "idle" ||
+        recentFleetAgents.get(id)?.closeReason === "pi_quit"
+      ) {
         const result = continueSubAgent(id, text);
         if (result.ok) {
           return { ok: true, message: `Follow-up sent to ${id}.` };
@@ -3014,10 +3253,12 @@ function createFleetDataSource(): FleetDataSource {
       if (!recentFleetAgents.delete(id)) {
         return { ok: false, message: `${id} is not a finished sub-agent.` };
       }
+      updateOpenAgents(id);
       return { ok: true, message: `Removed finished sub-agent ${id}.` };
     },
     removeAllFinished: () => {
       const count = recentFleetAgents.size;
+      for (const id of recentFleetAgents.keys()) updateOpenAgents(id);
       recentFleetAgents.clear();
       return {
         ok: true,
@@ -4195,14 +4436,14 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_continue",
     label: "Continue Sub-Agent",
     description:
-      "Send a direct follow-up task to an idle reusable sub-agent (same task/context only; use subagent_spawn for unrelated work).",
+      "Send a direct follow-up task to an idle reusable sub-agent, or to one that stopped when Pi quit (same task/context only; use subagent_spawn for unrelated work).",
     promptGuidelines: [SUBAGENT_NO_POLL_GUIDELINE],
     parameters: {
       type: "object",
       properties: {
         agent_id: {
           type: "string",
-          description: "Idle reusable agent ID",
+          description: "Agent ID",
         },
         task: {
           type: "string",
@@ -4325,6 +4566,22 @@ export default function (pi: ExtensionAPI) {
     ) {
       if (params.agent_id) {
         const agent = activeAgents.get(params.agent_id);
+        const closed = recentFleetAgents.get(params.agent_id);
+        if (!agent && closed?.closeReason === "pi_quit") {
+          const stopped = {
+            found: true,
+            agent: {
+              id: closed.id,
+              agentType: closed.agentType,
+              taskTitle: closed.taskTitle,
+              status: "stopped with Pi, can be continued",
+            },
+          };
+          return {
+            content: [{ type: "text", text: JSON.stringify(stopped, null, 2) }],
+            details: stopped,
+          };
+        }
         if (!agent) {
           const notFound = {
             found: false,
@@ -4363,11 +4620,15 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
+      const stoppedWithPi = Array.from(recentFleetAgents.values())
+        .filter((agent) => agent.closeReason === "pi_quit")
+        .map(({ id, agentType, taskTitle }) => ({ id, agentType, taskTitle }));
       const status = {
         summary: buildStatusSummary(),
         agents: Array.from(activeAgents.values()).map((agent) =>
           buildCompactAgentStatusSnapshot(agent),
         ),
+        ...(stoppedWithPi.length > 0 ? { stoppedWithPi } : {}),
       };
 
       return {
@@ -4742,15 +5003,8 @@ export default function (pi: ExtensionAPI) {
     persistedState.reloading = false;
     persistedState.sendCompletionMessage = null;
     persistedState.updateSubAgentStatus = null;
-    persistedState.pendingCompletions.length = 0;
-    for (const agent of Array.from(activeAgents.values())) {
-      terminateSubAgentWithoutNotification(
-        agent,
-        `interrupted by session ${event.reason}`,
-      );
-    }
-    activeAgents.clear();
-    recentFleetAgents.clear();
+    stopAllAgents(`interrupted by session ${event.reason}`);
+    persistedState.openAgentsFile = undefined;
   });
 
   // Set up status on session start
@@ -4767,6 +5021,8 @@ export default function (pi: ExtensionAPI) {
       }, reloadFlushFallbackMs);
       timer.unref?.();
       persistedState.reloadFlushTimer = timer;
+      // Also after an update from a version that did not save open agents.
+      persistedState.openAgentsFile = getOpenAgentsFile(ctx);
       try {
         refreshConfiguredAgents(ctx.cwd, projectSettingsAreTrusted(ctx));
         enforceIdleSubagentLimit();
@@ -4779,16 +5035,10 @@ export default function (pi: ExtensionAPI) {
     clearReloadWatchdog();
     clearReloadFlushTimer();
     if (persistedState.reloading) {
-      for (const agent of Array.from(activeAgents.values())) {
-        terminateSubAgentWithoutNotification(
-          agent,
-          `interrupted by session ${event.reason}`,
-        );
-      }
-      activeAgents.clear();
-      recentFleetAgents.clear();
-      persistedState.pendingCompletions.length = 0;
+      stopAllAgents(`interrupted by session ${event.reason}`);
     }
+    persistedState.openAgentsFile = getOpenAgentsFile(ctx);
+    restoreOpenAgents();
     persistedState.reloading = false;
     persistedState.sendCompletionMessage = localSendCompletionMessage;
     refreshConfiguredAgents(ctx.cwd, projectSettingsAreTrusted(ctx));
@@ -4810,18 +5060,16 @@ export default function (pi: ExtensionAPI) {
         persistedState.reloading = false;
       }
       // Kill any remaining processes and clear the list
-      for (const agent of Array.from(activeAgents.values())) {
-        terminateSubAgentWithoutNotification(agent, "interrupted by /new");
-      }
-      activeAgents.clear();
-      recentFleetAgents.clear();
+      stopAllAgents("interrupted by /new");
+      // Another extension may still cancel /new, and the session goes on.
+      restoreOpenAgents();
       updateSubAgentStatus();
     }
   });
 }
 
 export const __test = {
-  resetState() {
+  resetState({ keepSpawnProcess = false } = {}) {
     lastRunPrompt = undefined;
     clearReloadWatchdog();
     clearReloadFlushTimer();
@@ -4832,6 +5080,7 @@ export const __test = {
     activeAgents.clear();
     recentFleetAgents.clear();
     persistedState.nextAgentId = 1;
+    persistedState.openAgentsFile = undefined;
     persistedState.nextIdleSequence = 1;
     persistedState.reloading = false;
     persistedState.sendCompletionMessage = null;
@@ -4847,8 +5096,13 @@ export const __test = {
     allowForkSubagent = true;
     reloadWatchdogMs = 60_000;
     reloadFlushFallbackMs = 1_000;
-    spawnProcess = spawn;
+    if (!keepSpawnProcess) spawnProcess = spawn;
     currentCtx = null;
+  },
+
+  getAgent: (id: string) => activeAgents.get(id),
+  forgetOpenAgentsFile() {
+    persistedState.openAgentsFile = undefined;
   },
 
   extractAssistantMessageText,

@@ -32,6 +32,11 @@ const testTmpDir = mkdtempSync(join(tmpdir(), "pi-subagent-test-"));
 process.env.TMPDIR = testTmpDir;
 process.on("exit", () => rmSync(testTmpDir, { recursive: true, force: true }));
 
+const unsavedSession = {
+  getSessionFile: () => undefined,
+  getSessionId: () => "unsaved",
+};
+
 function createFakeChildProcess() {
   const proc = new EventEmitter() as ChildProcess & EventEmitter;
   (proc as any).stdout = new EventEmitter();
@@ -984,6 +989,7 @@ for (const { name, settings, level, expected } of [
       await command.handler("list", {
         cwd: agentDir,
         isProjectTrusted: () => true,
+        sessionManager: unsavedSession,
         model: { provider: "provider", id: "current" },
         ui: {
           notify: (text: string, notifyLevel: string) =>
@@ -1050,6 +1056,7 @@ test("hides and rejects the built-in fork agent when disabled", async () => {
       {
         cwd,
         isProjectTrusted: () => true,
+        sessionManager: unsavedSession,
         model: { provider: "provider/current", id: "model-id" },
         ui: { setStatus() {} },
       },
@@ -1067,6 +1074,7 @@ test("hides and rejects the built-in fork agent when disabled", async () => {
       {
         cwd,
         isProjectTrusted: () => true,
+        sessionManager: unsavedSession,
         model: { provider: "provider/current", id: "model-id" },
       },
     );
@@ -1091,6 +1099,7 @@ test("hides and rejects the built-in fork agent when disabled", async () => {
           {
             cwd,
             isProjectTrusted: () => true,
+            sessionManager: unsavedSession,
             model: { provider: "provider/current", id: "model-id" },
           },
         ),
@@ -1380,6 +1389,7 @@ test("uses the current model for the built-in default sub-agent", async () => {
       {
         cwd,
         isProjectTrusted: () => true,
+        sessionManager: unsavedSession,
         model: { provider: "provider/current", id: "model/current" },
       },
     );
@@ -1438,6 +1448,7 @@ test("inherits the current model for configured agents without a model", async (
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model/current" },
     };
     const listTool = tools.find((tool) => tool.name === "subagent_list_types");
@@ -2148,6 +2159,7 @@ test("preserves active agents and restores status across reload", async () => {
     const makeCtx = (statusTarget = statuses) => ({
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: {
         setStatus(_key: string, value?: string) {
@@ -2227,6 +2239,7 @@ test("queues completions during reload and flushes them after resources_discover
     const makeCtx = () => ({
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
       isIdle: () => true,
@@ -2315,6 +2328,7 @@ test("quiet fallback flushes queued completions without starting a turn", async 
     const makeCtx = () => ({
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
       isIdle: () => true,
@@ -2403,6 +2417,7 @@ test("non-reload shutdown and session starts clear persisted state", async () =>
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
       isIdle: () => true,
@@ -2481,6 +2496,7 @@ test("watchdog cleans up orphaned agents after a failed reload", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
     };
@@ -2540,6 +2556,7 @@ test("reusable idle agent survives reload and accepts continuation", async () =>
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
     };
@@ -2614,6 +2631,7 @@ test("preserves next agent id across reload", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
     };
@@ -2665,6 +2683,7 @@ test("back-to-back reload during flush requeues unsent completions", async () =>
   const makeCtx = () => ({
     cwd,
     isProjectTrusted: () => true,
+    sessionManager: unsavedSession,
     model: { provider: "provider/current", id: "model-id" },
     ui: { setStatus() {} },
     isIdle: () => true,
@@ -3691,6 +3710,7 @@ test("spawns reusable agents with keep-alive and a reuse nudge", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
     };
     const listed = await listTypesTool.execute(
@@ -3806,6 +3826,7 @@ test("agents are reusable unless the type or the spawn opts out", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
     };
     const listTypesTool = tools.find(
@@ -4360,6 +4381,7 @@ test("idle limit does not close an agent before its completion is delivered", as
   const makeCtx = () => ({
     cwd,
     isProjectTrusted: () => true,
+    sessionManager: unsavedSession,
     model: { provider: "provider/current", id: "model-id" },
     ui: { setStatus() {} },
     isIdle: () => true,
@@ -4457,6 +4479,7 @@ test("idle limit counts adopted agents and preserves idle order across reload", 
   const makeCtx = () => ({
     cwd,
     isProjectTrusted: () => true,
+    sessionManager: unsavedSession,
     model: { provider: "provider/current", id: "model-id" },
     ui: { setStatus() {} },
     isIdle: () => true,
@@ -5567,6 +5590,7 @@ test("ignores stale context updates after session replacement", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       get ui() {
         if (stale) {
@@ -5587,6 +5611,7 @@ test("ignores stale context updates after session replacement", async () => {
     const freshCtx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: {
         setStatus() {
@@ -5647,6 +5672,7 @@ test("drops completion messages when the extension context is stale", async () =
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
       isIdle: () => {
@@ -5712,6 +5738,7 @@ test("drops completion messages when pi.sendMessage reports a stale context", as
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
       isIdle: () => true,
@@ -5765,6 +5792,7 @@ test("propagates non-stale status and completion errors", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: {
         setStatus() {
@@ -5839,6 +5867,7 @@ test("propagates non-stale sendMessage errors", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: { setStatus() {} },
       isIdle: () => true,
@@ -5891,6 +5920,7 @@ test("detects stale context errors wrapped in Error.cause and handles cycles", a
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: {
         setStatus() {
@@ -5908,6 +5938,7 @@ test("detects stale context errors wrapped in Error.cause and handles cycles", a
     const cyclicCtx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: {
         setStatus() {
@@ -5957,6 +5988,7 @@ test("resetState clears the active extension context", async () => {
     const ctx = {
       cwd,
       isProjectTrusted: () => true,
+      sessionManager: unsavedSession,
       model: { provider: "provider/current", id: "model-id" },
       ui: {
         setStatus() {
@@ -7294,5 +7326,435 @@ test("reports sub-agent cache misses, starting from the parent's last request fo
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(agentDir, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+/** A Pi with saved sessions, which can quit and start again. */
+function createRestartHarness() {
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-subagent-restart-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const sessionsDir = join(agentDir, "sessions", "subagents");
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    JSON.stringify({
+      "pi-subagent": {
+        maxIdleSubagents: 1,
+        agents: {
+          reviewer: {
+            model: "provider/reviewer",
+            thinkingLevel: "high",
+            excludeTools: ["edit", "write"],
+            extraContext: "Review only.",
+          },
+          once: { model: "provider/once", reusable: false },
+        },
+      },
+    }),
+  );
+
+  const children: Array<
+    ReturnType<typeof createFakeChildProcess> & {
+      args: string[];
+      env: NodeJS.ProcessEnv;
+    }
+  > = [];
+  __test.resetState();
+  __test.setSpawnProcess(((
+    _command: string,
+    args: string[],
+    options: { env: NodeJS.ProcessEnv },
+  ) => {
+    const child = createFakeChildProcess();
+    children.push({ ...child, args, env: options.env });
+    const id = args[args.indexOf("--session-id") + 1];
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(
+      join(sessionsDir, `2027_${id}.jsonl`),
+      `${JSON.stringify({ type: "session", version: 3, id, timestamp: "2027-01-01T00:00:00.000Z", cwd: agentDir })}\n`,
+    );
+    return child.proc;
+  }) as never);
+
+  const userEntry = {
+    type: "message",
+    id: "u1",
+    parentId: null,
+    timestamp: "2027-01-01T00:00:00.000Z",
+    message: { role: "user", content: "hello" },
+  };
+  let tools: any[] = [];
+  let handlers = new Map<string, (event: any, ctx: any) => any>();
+  const ctx = {
+    cwd: agentDir,
+    isProjectTrusted: () => true,
+    model: { provider: "provider", id: "main" },
+    ui: { setStatus() {} },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    getSystemPrompt: () => "The system prompt.",
+    sessionManager: {
+      id: "parent",
+      getSessionFile: () => join(agentDir, "parent.jsonl"),
+      getSessionId(): string {
+        return this.id;
+      },
+      getLeafEntry: () => userEntry,
+      getBranch: () => [userEntry],
+      getHeader: () => ({ type: "session", version: 3, id: "parent" }),
+    },
+  };
+  const start = (reason = "startup") => {
+    tools = [];
+    handlers = new Map();
+    extension({
+      registerTool: (tool: any) => tools.push(tool),
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on: (event: string, handler: (event: any, ctx: any) => any) =>
+        handlers.set(event, handler),
+      sendMessage() {},
+      getThinkingLevel: () => "medium",
+    } as any);
+    return handlers.get("session_start")?.({ reason }, ctx);
+  };
+  const call = (name: string, params: unknown) =>
+    tools
+      .find((tool) => tool.name === name)
+      .execute("call", params, undefined, undefined, ctx);
+
+  return {
+    children,
+    sessionsDir,
+    ctx,
+    start,
+    call,
+    quit: () => handlers.get("session_shutdown")?.({ reason: "quit" }, ctx),
+    quitForReload: () =>
+      handlers.get("session_shutdown")?.({ reason: "reload" }, ctx),
+    beforeNew: () =>
+      handlers.get("session_before_switch")?.({ reason: "new" }, ctx),
+    async restart() {
+      await this.quit();
+      // A new process knows nothing of the old one.
+      __test.resetState({ keepSpawnProcess: true });
+      await start();
+    },
+    async stopped(): Promise<string[]> {
+      const status = await call("subagent_status", {});
+      return (status.details.stoppedWithPi ?? []).map((agent: any) => agent.id);
+    },
+    dispose() {
+      __test.resetState();
+      if (previousAgentDir === undefined)
+        delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(agentDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("an agent that was open when Pi quit can be continued after a restart", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", {
+      agent: "reviewer",
+      task: "Review the change",
+      title: "Review",
+    });
+    await pi.restart();
+
+    assert.deepEqual(await pi.stopped(), ["1"]);
+    const shown = __test.createFleetDataSource().getAgent("1");
+    assert.equal(shown?.status, "interrupted");
+    assert.equal(shown?.taskTitle, "Review");
+    assert.equal(pi.children.length, 1, "nothing starts by itself");
+
+    const result = await pi.call("subagent_continue", {
+      agent_id: "1",
+      task: "Finish the review",
+    });
+    assert.equal(result.details.continued, true);
+    const [first, second] = pi.children;
+    const withoutName = (args: string[]) =>
+      args.filter((_arg, index) => args[index - 1] !== "--name");
+    assert.deepEqual(withoutName(second!.args), withoutName(first!.args));
+    assert.equal(second!.env.PI_SUBAGENT_CHILD, first!.env.PI_SUBAGENT_CHILD);
+    assert.equal(second!.env.PI_SUBAGENT_KEEP_ALIVE, "1");
+    const prompt = JSON.parse(second!.writes[0]!).message as string;
+    assert.match(prompt, /Pi was restarted/);
+    assert.match(prompt, /Review only\./);
+    assert.match(prompt, /Finish the review/);
+
+    assert.deepEqual(await pi.stopped(), []);
+    const spawned = await pi.call("subagent_spawn", {
+      agent: "reviewer",
+      task: "Another",
+    });
+    assert.equal(spawned.details.agentId, "2", "the ID is not used twice");
+
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), ["1", "2"]);
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("agents closed on purpose do not come back after a restart", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    const finish = (index: number) => {
+      const agent = __test.getAgent(String(index));
+      __test.handleSubAgentEvent(agent!, {
+        type: "message_end",
+        message: assistantMessage("Done."),
+      });
+      __test.settleSubAgent(agent!, "finished");
+    };
+    for (const agent of ["once", "reviewer", "reviewer", "reviewer"]) {
+      await pi.call("subagent_spawn", { agent, task: "Work" });
+    }
+    finish(1);
+    finish(2);
+    finish(3); // closes 2, since only one may stay idle
+    await pi.call("subagent_kill", { agent_id: "4" });
+
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), ["3"], "the idle one stays");
+    __test.createFleetDataSource().remove("3");
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), []);
+    assert.deepEqual(
+      readdirSync(pi.sessionsDir).filter((file) => file.endsWith(".json")),
+      [],
+    );
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("an agent whose process dies before Pi does can be continued", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    pi.children[0]!.proc.emit("exit", null, "SIGHUP");
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    __test.handleSubAgentEvent(__test.getAgent("2")!, {
+      type: "message_end",
+      message: assistantMessage("Done."),
+    });
+    pi.children[1]!.proc.emit("exit", null, "SIGHUP"); // before it was idle
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), ["1", "2"]);
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("stopped agents belong to one session, and need their saved session", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+
+    pi.ctx.sessionManager.id = "fork-of-parent";
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), []);
+
+    pi.ctx.sessionManager.id = "parent";
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), ["1"]);
+
+    for (const file of readdirSync(pi.sessionsDir)) {
+      if (file.endsWith(".jsonl")) rmSync(join(pi.sessionsDir, file));
+    }
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), []);
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("a resumed fork keeps the prompt and the cache identity of its parent", async () => {
+  const pi = createRestartHarness();
+  try {
+    pi.ctx.model = { provider: "claude-bridge", id: "main" };
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "fork", task: "Work" });
+    await pi.restart();
+    await pi.call("subagent_continue", { agent_id: "1", task: "Go on" });
+
+    const [first, second] = pi.children;
+    assert.ok(first!.args.includes("--fork"));
+    assert.ok(!second!.args.includes("--fork"));
+    assert.equal(second!.env.PI_SUBAGENT_FORK_CHILD, "1");
+    assert.equal(second!.env.PI_SUBAGENT_FORK_PARENT_SESSION_ID, "parent");
+    assert.equal(
+      readFileSync(second!.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE!, "utf8"),
+      "The system prompt.",
+    );
+    assert.match(
+      JSON.parse(second!.writes[0]!).message,
+      /as your final response/,
+    );
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("a resumed fork gets the parent's prompt only for the same bridge model", async () => {
+  const bridge = { provider: "claude-bridge", id: "main" };
+  for (const [before, after] of [
+    [{ provider: "provider", id: "main" }, undefined],
+    [bridge, { provider: "claude-bridge", id: "other" }],
+  ] as const) {
+    const pi = createRestartHarness();
+    try {
+      pi.ctx.model = before;
+      await pi.start();
+      await pi.call("subagent_spawn", { agent: "fork", task: "Work" });
+      pi.ctx.model = after ?? before;
+      await pi.restart();
+      await pi.call("subagent_continue", { agent_id: "1", task: "Go on" });
+      assert.equal(
+        pi.children[1]!.env.PI_SUBAGENT_FORK_SYSTEM_PROMPT_FILE,
+        undefined,
+      );
+    } finally {
+      pi.dispose();
+    }
+  }
+});
+
+test("the fleet window continues or removes an agent that stopped with Pi", async () => {
+  const pi = createRestartHarness();
+  const openWindow = () => {
+    const window = new SubagentFleetComponent(
+      { terminal: { rows: 24, columns: 100 }, requestRender() {} } as never,
+      {
+        fg: (_color: string, text: string) => text,
+        bg: (_color: string, text: string) => text,
+        bold: (text: string) => text,
+      } as never,
+      __test.createFleetDataSource(),
+      () => {},
+      60_000,
+    );
+    window.dispose(); // stops its timer
+    return window;
+  };
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    await pi.restart();
+    const component = openWindow();
+    const screen = () => component.render(100).join("\n");
+    assert.match(screen(), /Press s to continue 1/);
+    assert.match(screen(), /■ Stopped +│/, "no time, which is not known");
+
+    for (const key of ["x", "y", "X", "y"]) component.handleInput(key);
+    assert.deepEqual(await pi.stopped(), ["1"], "there is nothing to stop");
+
+    component.handleInput("s");
+    assert.match(screen(), /Continue 1:/);
+    for (const key of "More") component.handleInput(key);
+    component.handleInput("\r");
+    assert.equal(pi.children.length, 2);
+    assert.match(JSON.parse(pi.children[1]!.writes[0]!).message, /More/);
+
+    for (const key of ["r", "R"]) {
+      await pi.restart();
+      assert.deepEqual(await pi.stopped(), ["1"]);
+      const window = openWindow();
+      window.handleInput(key);
+      window.handleInput("y");
+      await pi.restart();
+      assert.deepEqual(await pi.stopped(), []);
+      await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    }
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("a continued idle agent is saved with its latest task", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    const agent = __test.getAgent("1")!;
+    __test.handleSubAgentEvent(agent, {
+      type: "message_end",
+      message: assistantMessage("Done."),
+    });
+    __test.settleSubAgent(agent, "finished");
+    await pi.call("subagent_continue", { agent_id: "1", task: "Second task" });
+    await pi.restart();
+    const status = await pi.call("subagent_status", { agent_id: "1" });
+    assert.equal(status.details.found, true);
+    assert.equal(status.details.agent.taskTitle, "Second task");
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("open agents stay saved when /new is canceled or a reload fails", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    await pi.beforeNew(); // canceled, so no other session starts
+    assert.deepEqual(await pi.stopped(), ["1"]);
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+
+    __test.setReloadWatchdogMs(1);
+    await pi.quitForReload();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(__test.getActiveAgentCount(), 0);
+    await pi.start("reload");
+    assert.deepEqual(await pi.stopped(), ["1", "2"]);
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("damaged entries of saved agents are skipped", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    const file = join(pi.sessionsDir, "parent.open.json");
+    const [saved] = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(
+      file,
+      JSON.stringify([null, { id: "2" }, { ...saved, id: "x" }, saved]),
+    );
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), ["1"]);
+    const spawned = await pi.call("subagent_spawn", {
+      agent: "reviewer",
+      task: "Another",
+    });
+    assert.equal(spawned.details.agentId, "2");
+  } finally {
+    pi.dispose();
+  }
+});
+
+test("agents start to be saved after a reload from a version that did not", async () => {
+  const pi = createRestartHarness();
+  try {
+    await pi.start();
+    await pi.quitForReload();
+    __test.forgetOpenAgentsFile();
+    await pi.start("reload");
+    await pi.call("subagent_spawn", { agent: "reviewer", task: "Work" });
+    await pi.restart();
+    assert.deepEqual(await pi.stopped(), ["1"]);
+  } finally {
+    pi.dispose();
   }
 });

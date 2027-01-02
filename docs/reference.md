@@ -26,14 +26,14 @@ Working agents show elapsed time and context size (`01m10s·0.070Mt`, in million
 
 - **Idle:** finished and ready for a follow-up.
 - **Done:** finished and closed; you can still open a copy.
-- **Stopped:** stopped before finishing.
+- **Stopped:** stopped before finishing, or open when you quit Pi. Continue the latter with `s`.
 - **Failed:** ended with an error.
 
 | Key                     | Action                                                           |
 | ----------------------- | ---------------------------------------------------------------- |
 | `↑` / `↓`, `j` / `k`    | Select a sub-agent (`Home` / `End` for first / last)             |
 | `Page Up` / `Page Down` | Scroll the selected session                                      |
-| `s`                     | Steer a running agent or continue an idle one                    |
+| `s`                     | Steer a running agent, or continue an idle or resumable one      |
 | `o`                     | Show a `pi --fork` command for the selected sub-agent            |
 | `x` / `X`               | Stop the selected agent / all running and idle agents            |
 | `r` / `R`               | Remove the selected Done, Stopped, or Failed agent / all of them |
@@ -58,7 +58,7 @@ Pi uses these tools from the conversation:
 | Tool                  | Purpose                                                      |
 | --------------------- | ------------------------------------------------------------ |
 | `subagent_spawn`      | Start a sub-agent and return immediately                     |
-| `subagent_continue`   | Send a direct follow-up to an idle reusable agent            |
+| `subagent_continue`   | Send a direct follow-up to an idle or resumable agent        |
 | `subagent_list_types` | List available agent types and their usage guidance          |
 | `subagent_steer`      | Send guidance to one running agent or `all`                  |
 | `subagent_checkin`    | Ask one running agent for a brief progress report            |
@@ -67,7 +67,7 @@ Pi uses these tools from the conversation:
 
 - **No polling:** Sub-agents report completion automatically; Pi should not poll with `subagent_status`, sleeps, or wait loops.
 - **Titles:** `subagent_spawn` and `subagent_continue` accept an optional `title` shown instead of the first line of the task.
-- **Continuation:** Use `subagent_continue` only for a direct follow-up to an idle agent's existing work; use `subagent_spawn` for unrelated work. Continued runs use `defaultTimeoutSeconds`.
+- **Continuation:** Use `subagent_continue` only for a direct follow-up to the existing work of an idle or resumable agent; use `subagent_spawn` for unrelated work. Continued runs use `defaultTimeoutSeconds`.
 - **Check-ins:** `subagent_checkin` requests one progress report while the agent keeps working. It is unavailable to current-session `fork` agents or when `tools`/`excludeTools` removes `subagent_report` or `subagent_complete`.
 
 ## Configuration
@@ -118,4 +118,5 @@ Settings are read from the `pi-subagent` namespace in `~/.pi/agent/settings.json
 
 - Empty, errored, aborted, or truncated responses are reported as failures rather than treated as complete.
 - Sub-agents (including idle ones) stop and finished fleet history clears when you quit Pi or leave the session (`/new`, `/resume`, `/fork`, `/clone`).
+- Agents that were open then are listed as Stopped when you return to the session. `s` or `subagent_continue` resumes one from its saved session. With `pi-claude-bridge`, the first request usually sends its whole conversation again.
 - Reloading the extension (`/reload`) keeps running and idle sub-agents plus finished fleet history alive and delivers completions once reload finishes.

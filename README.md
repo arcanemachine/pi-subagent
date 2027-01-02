@@ -117,6 +117,6 @@ See the [full reference](docs/reference.md) for all options, limits, fleet keys,
 ## Limitations
 
 - Sub-agents work in the same directory as you and can edit files. Avoid giving two of them the same files to change.
-- Sub-agents stop when you quit Pi or leave the session (`/new`, `/resume`, `/fork`, `/clone`); `/reload` keeps them running.
+- Sub-agents stop when you quit Pi or leave the session (`/new`, `/resume`, `/fork`, `/clone`); `/reload` keeps them running. Back in the same session, Pi can continue them.
 - Each sub-agent uses your model quota, and a `fork` starts with your whole conversation.
 - Sub-agent sessions are saved under `~/.pi/agent/sessions/subagents` and are not deleted automatically.

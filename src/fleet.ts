@@ -15,6 +15,9 @@ const DETAIL_SCROLL_STEP = 3;
 
 type Theme = ExtensionContext["ui"]["theme"];
 
+/** Why an agent was closed. One with `pi_quit` can still be continued. */
+export type CloseReason = "idle_limit" | "pi_quit";
+
 export interface FleetAgentSummary {
   id: string;
   agentType?: string;
@@ -26,7 +29,7 @@ export interface FleetAgentSummary {
     | "completed"
     | "error"
     | "interrupted";
-  closeReason?: "idle_limit";
+  closeReason?: CloseReason;
   taskTitle: string;
   startTime: number;
   endTime?: number;
@@ -119,7 +122,7 @@ const HELP: readonly (readonly [string, string])[] = [
   ["● 01m10s·0.070Mt", "Working: the time, and its context in million tokens"],
   ["✓ Idle", "Finished, and ready for more work (s)"],
   ["✓ Done", "Finished and closed. You can still open a copy (o)"],
-  ["■ Stopped", "Stopped before it finished"],
+  ["■ Stopped", "Stopped, by you or with Pi. After a restart, continue with s"],
   ["✗ Failed", "Ended with an error"],
   ["", ""],
   ["", "Only the latest few stay idle. Older ones are closed by themselves,"],
@@ -153,12 +156,21 @@ function isWorking(agent: FleetAgentSummary | undefined): boolean {
   return agent?.status === "starting" || agent?.status === "running";
 }
 
-function isSteerable(agent: FleetAgentSummary | undefined): boolean {
+function isOpen(agent: FleetAgentSummary | undefined): boolean {
   return isWorking(agent) || agent?.status === "idle";
 }
 
+/** Whether `s` gives an agent more work, also one that stopped with Pi. */
+function isContinuable(agent: FleetAgentSummary | undefined): boolean {
+  return agent?.status === "idle" || agent?.closeReason === "pi_quit";
+}
+
+function isSteerable(agent: FleetAgentSummary | undefined): boolean {
+  return isWorking(agent) || isContinuable(agent);
+}
+
 function isFinished(agent: FleetAgentSummary | undefined): boolean {
-  return Boolean(agent) && !isSteerable(agent);
+  return Boolean(agent) && !isOpen(agent);
 }
 
 function statusGlyph(agent: FleetAgentSummary, theme: Theme): string {
@@ -333,7 +345,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 
   private beginStopSelected(): void {
     const selected = this.agents[this.selected];
-    if (!isSteerable(selected)) return;
+    if (!isOpen(selected)) return;
 
     this.mode = "confirm";
     this.confirmAction = {
@@ -345,7 +357,7 @@ export class SubagentFleetComponent implements Component, Focusable {
   }
 
   private beginStopAll(): void {
-    if (!this.agents.some(isSteerable)) return;
+    if (!this.agents.some(isOpen)) return;
 
     this.mode = "confirm";
     this.confirmAction = { kind: "stop-all" };
@@ -550,7 +562,12 @@ export class SubagentFleetComponent implements Component, Focusable {
     const lines: string[] = [];
     const identity = `${agent.agentType ?? "agent"} · ${agent.model ?? "model unknown"}`;
     const tokens = formatContextTokens(agent.contextTokens);
-    const state = `${statusGlyph(agent, this.theme)} ${STATUS_LABELS[agent.status]} · ${formatDuration(agent)}${tokens ? ` · ${tokens}` : ""}`;
+    // When an agent stopped with Pi is not known.
+    const duration =
+      isWorking(agent) || agent.endTime !== undefined
+        ? ` · ${formatDuration(agent)}`
+        : "";
+    const state = `${statusGlyph(agent, this.theme)} ${STATUS_LABELS[agent.status]}${duration}${tokens ? ` · ${tokens}` : ""}`;
     lines.push(
       rightAligned(
         this.theme.fg("muted", ` ${identity}`),
@@ -794,10 +811,9 @@ export class SubagentFleetComponent implements Component, Focusable {
       const targetAgent = this.steerTargetId
         ? this.source.getAgent(this.steerTargetId)
         : undefined;
-      const label =
-        targetAgent?.status === "idle"
-          ? ` Continue ${target}: `
-          : ` Steer ${target}: `;
+      const label = isContinuable(targetAgent)
+        ? ` Continue ${target}: `
+        : ` Steer ${target}: `;
       const inputWidth = Math.max(1, innerWidth - visibleWidth(label));
       const inputLine = this.input.render(inputWidth)[0] ?? "";
       lines.push(
@@ -805,14 +821,13 @@ export class SubagentFleetComponent implements Component, Focusable {
       );
     } else {
       const selected = this.agents[this.selected];
-      const target =
-        selected?.status === "idle"
-          ? ` Press s to continue ${selected.id}`
-          : isSteerable(selected)
-            ? ` Press s to steer ${selected?.id}`
-            : selected
-              ? " Session finished"
-              : " No sub-agent session selected";
+      const target = isContinuable(selected)
+        ? ` Press s to continue ${selected?.id}`
+        : isSteerable(selected)
+          ? ` Press s to steer ${selected?.id}`
+          : selected
+            ? " Session finished"
+            : " No sub-agent session selected";
       lines.push(
         border("│") +
           fit(this.theme.fg("dim", ` ›${target}`), innerWidth) +
